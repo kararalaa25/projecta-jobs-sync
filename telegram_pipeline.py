@@ -1,0 +1,450 @@
+"""Durable message inbox, grounded multi-job extraction and atomic publication.
+
+The inbox is service-role only. Both cron and Telethon use this module; local
+outboxes are a secondary recovery aid, never the source of serverless durability.
+"""
+import asyncio
+import contextvars
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
+
+import telegram_scraper as scraper
+
+LOG = logging.getLogger('telegram_pipeline')
+PARSER_VERSION = 3
+
+DIAGNOSTIC_PREFIX = 'failed:'
+DIAGNOSTIC_STAGES = frozenset({'parse','records','fallback','hold','deletion','commit'})
+_STAGE = contextvars.ContextVar('telegram_ingestion_stage', default='unknown')
+
+
+async def retry_io(call, attempts=3):
+    """Retry transient I/O only; cancellation and permanent data errors propagate."""
+    for attempt in range(attempts):
+        try:
+            return await asyncio.to_thread(call)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = str(getattr(exc, 'code', ''))
+            transient = isinstance(exc, (OSError, TimeoutError, scraper.httpx.TransportError)) or code in {'429','500','502','503','504','40001','40P01','57014'} or code.startswith('08')
+            if not transient or attempt == attempts - 1:
+                raise
+            await asyncio.sleep(2 ** attempt)
+
+
+def enqueue_post(db, post, chat_id, channel):
+    """One RPC makes receipt creation/edit ordering atomic across workers."""
+    now = datetime.now(timezone.utc).isoformat()
+    return db.rpc('enqueue_telegram_message', {'p_message': {
+        'message_key': scraper.message_key(chat_id, channel, post.id),
+        'chat_id': chat_id, 'channel': channel.lower().lstrip('@'),
+        'message_id': post.id, 'raw_text': post.raw_text or '',
+        'posted_at': post.date.isoformat(),
+        'observed_at': getattr(post, 'observed_at', now),
+        'source_hash': scraper.text_hash(post.raw_text or ''),
+    }, 'p_parser_version': PARSER_VERSION}).execute().data
+
+
+def fallback_post(text):
+    """Conservative splitting of explicit numbered job sections during AI outages.
+
+    Responsibility/qualification bullets are not offers. Unstructured compilations
+    remain raw and pending AI; they are never silently marked fully parsed.
+    """
+    starts = [start for start, _ in scraper.explicit_job_sections(text)]
+    end = len(text)
+    shared = [text[:starts[0]].strip()] if len(starts) > 1 and text[:starts[0]].strip() else []
+    if len(starts) > 1:
+        # Only an explicitly shared application footer may supply contacts to all.
+        # An unlabeled phone at the end can belong to the final offer alone.
+        for marker in re.finditer(r"(?im)^[^\S\n]*(?:للتقديم|للتواصل|التقديم|التواصل|apply|contact)[^\n]*(?:لجميع|لكل|جميع|لكافة|كافة|\ball\b)[^\n]*", text):
+            if marker.start() > starts[-1]:
+                end = marker.start()
+                shared.append(text[end:].strip())
+                break
+    if len(starts) > 1 and end == len(text):
+        # A single unlabeled contact footer after the final offer may be shared,
+        # but a contact on the role heading itself stays section-local.
+        lines = text[starts[-1]:].splitlines()
+        for offset, line in enumerate(lines[1:], start=1):
+            stripped = line.strip()
+            if not stripped or scraper.hiring_marker_present(stripped) or scraper.classify_roles(stripped):
+                continue
+            contacts = scraper.extract_contacts(stripped)
+            if any(contacts.values()):
+                cut = starts[-1] + sum(len(part) + 1 for part in lines[:offset])
+                if cut < len(text):
+                    end = cut
+                    shared.append(text[end:].strip())
+                break
+    sections = [text[a:b].strip() for a,b in zip(starts, starts[1:] + [end])] if len(starts) > 1 else [text.strip()]
+    jobs = []
+    for section in sections:
+        job = scraper.regex_job(section)
+        # Explicit job-list headers may put "مطلوب" only in the common intro.
+        if job is None and len(starts)>1 and scraper.raw_job_allowed(text):
+            job = scraper.regex_job('مطلوب للعمل\n' + section)
+        if job:
+            jobs.append(scraper.ExtractedJob(**job.model_dump(),source_text=section))
+    parsed = scraper.ParsedPost(jobs=jobs, shared_context=shared)
+    kept, ambiguous = scraper.validate_shared_context(text, parsed.jobs, parsed.shared_context)
+    parsed.shared_context = kept
+    if ambiguous:
+        scraper.add_review_reason(parsed, 'ambiguous_shared_contact')
+    return parsed
+
+
+def job_records(parsed, message, chat_id, channel, storage, fallback=False):
+    """Scope contacts, classification and locations to one offer + common context."""
+    records, seen = [], set()
+    channel = str(channel).strip().lstrip('@').lower()
+    common = '\n'.join(parsed.shared_context)
+    common_contacts = scraper.extract_contacts(common)
+    ordered = sorted(parsed.jobs, key=lambda j: (message.raw_text.find(j.source_text), j.role_category or "", j.title or ""))
+    local_contacts = [scraper.extract_contacts(job.source_text.strip()) for job in ordered]
+    # A "shared" value that also appears as one section's local contact is not
+    # shared at all; inheriting it would leak one role's contact to its siblings.
+    local_values = {key: {item[key] for item in local_contacts if item.get(key)} for key in common_contacts}
+    shared_contacts = {key: (value if value and value not in local_values[key] else None)
+                       for key, value in common_contacts.items()}
+    for job, local in zip(ordered, local_contacts):
+        if not job.is_job_offer or job.disposition in ('marketplace_item', 'ignore'):
+            continue
+        section = job.source_text.strip()
+        scope = section + '\n' + common
+        contacts = {key: local[key] or shared_contacts[key] for key in local}
+        roles = scraper.classify_roles(job.title or '')
+        role = roles[0] if len(roles)==1 else job.role_category
+        if not role or not job.title or not job.title.strip():
+            scraper.add_review_reason(parsed, 'unknown_specialty')
+            continue
+        places = scraper.locations(section) or scraper.locations(common)
+        city = places[0] if places else (job.city if job.city in [g['id'] for g in scraper.GOVERNORATES] else '')
+        description = section + ('\n\n' + common if common else '')
+        # Don't multiply identical extractions, but keep same-role distinct offers.
+        fingerprint = (section,role,job.company_name,job.city,job.salary_text,job.employment_type)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        index = len(records)
+        base = scraper.native_id(chat_id,channel,message.id)
+        identity = base if index==0 else str(uuid5(NAMESPACE_URL,f'projecta-jobs:telegram:{scraper.message_key(chat_id,channel,message.id)}:job:{index+1}'))
+        schedule = scraper.employment_type(section) or scraper.employment_type(common) or job.employment_type
+        # Marketplace constraint uses locum_temp for contract/internship, not contract.
+        native_schedule = {'Full-time':'full_time','Part-time':'part_time','Contract':'locum_temp','Internship':'locum_temp'}.get(schedule)
+        meta = {'phone':contacts['contact_phone'],'whatsapp':contacts['contact_whatsapp'],'telegram':contacts['contact_telegram'],
+                'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
+                'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),
+                'source_text_hash':scraper.text_hash(message.raw_text),'source_posted_at':message.date.isoformat(),
+                'role_category':role,'role_categories':[role],'governorate':city or None,'governorates':places or ([city] if city else []),
+                'employment_type':schedule,'parsing_status':'retry' if fallback else 'parsed','parser_version':PARSER_VERSION,'job_index':index+1,
+                'classification':getattr(parsed,'classification',None),'disposition':job.disposition,
+                'needs_review':bool(getattr(parsed,'needs_review',False) or fallback),
+                'review_reasons':list(getattr(parsed,'review_reasons',[]) or [])}
+        records.append({'id':identity,'title':job.title.strip(),'description':description,'role_category':role,
+                        'location_city':city or '', 'salary_range':job.salary_text if job.salary_text and job.salary_text in scope else None,'employment_type':native_schedule,
+                        'source':'telegram','created_at':message.date.isoformat(),'contact_info':json.dumps(meta,ensure_ascii=False),
+                        **scraper.native_contact_fields(contacts,storage)})
+    return records
+
+
+PENDING_RPC = 'commit_telegram_jobs_initial_status'
+REVIEW_PREFIX = 'review:'
+
+
+def set_stage(stage):
+    """Mark the processing stage for a possible later failure diagnostic."""
+    if stage in DIAGNOSTIC_STAGES:
+        _STAGE.set(stage)
+
+
+def diagnostic_category(exc):
+    """Sanitized exception class only; never exception text or post content."""
+    name = ''.join(ch for ch in type(exc).__name__ if ch.isascii() and (ch.isalnum() or ch == '_'))
+    return (name or 'Exception')[:48]
+
+
+async def record_failed_receipt(db, receipt, exc):
+    """Attach sanitized stage/category to a failed receipt, without interrupting ingestion."""
+    try:
+        if str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX):
+            return None  # Never rewrite a moderation hold.
+        stage = _STAGE.get()
+        if stage not in DIAGNOSTIC_STAGES:
+            stage = 'unknown'
+        value = f'{DIAGNOSTIC_PREFIX}{stage}:{diagnostic_category(exc)}'[:100]
+        now = datetime.now(timezone.utc).isoformat()
+
+        def write():
+            db.table('telegram_ingestion_messages').update({
+                'error_type': value, 'updated_at': now,
+            }).eq('message_key', receipt['message_key']).or_(
+                'error_type.is.null,error_type.not.like.review:%').execute()
+
+        await asyncio.to_thread(write)  # A failing DB must not block other receipts.
+        return value
+    except Exception as diag_exc:
+        LOG.warning('Failure diagnostic unavailable (%s)', type(diag_exc).__name__)
+        return None
+
+
+def pending_rpc_unavailable(exc):
+    """True only for a missing/unsupported additive RPC, never for data errors."""
+    code = str(getattr(exc, 'code', ''))
+    message = str(exc).lower()
+    return (code in {'PGRST202', '42883'} or PENDING_RPC in message
+            or ('function' in message and 'does not exist' in message))
+
+
+def commit_jobs(db, receipt, records, retry=False, error=None, *, initial_status=None):
+    """Route uncertain records to the pending RPC; never downgrade to active."""
+    params = {'p_message_key':receipt['message_key'],
+        'p_source_hash':receipt['source_hash'],'p_records':records,'p_parser_version':PARSER_VERSION,
+        'p_retry':retry,'p_error_type':error,
+        'p_legacy_id':scraper.native_id(receipt['chat_id'],receipt['channel'],receipt['message_id'])}
+    if initial_status == 'pending':
+        params['p_initial_status'] = 'pending'
+        return db.rpc(PENDING_RPC, params).execute().data
+    return db.rpc('commit_telegram_jobs', params).execute().data
+
+
+def published_source_hashes(db, receipt):
+    """Read only the hash metadata of previously published children."""
+    ids = receipt.get('job_ids') or []
+    if not ids:
+        return set()
+    try:
+        rows = db.table('job_offers').select('contact_info').in_('id', ids).execute().data or []
+    except Exception:
+        return set()
+    hashes = set()
+    for row in rows:
+        try:
+            value = json.loads(row.get('contact_info') or '{}').get('source_text_hash')
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if value:
+            hashes.add(value)
+    return hashes
+
+
+def hold_receipt(db, receipt, reason):
+    """Park a receipt for review without writing jobs or publishing anything."""
+    now = datetime.now(timezone.utc).isoformat()
+    return db.table('telegram_ingestion_messages').update({
+        'state':'retry','error_type':(REVIEW_PREFIX+reason)[:100],
+        'next_attempt_at':now,'updated_at':now,
+    }).eq('message_key',receipt['message_key']).execute().data
+
+
+def deletion_decision(db, receipt, text, records):
+    """Return 'delete' only for a verified whole-post closure, else 'hold'."""
+    prior = receipt.get('job_ids') or []
+    if not prior or records:
+        return 'normal'
+    if scraper.hiring_marker_present(text) or scraper.explicit_job_sections(text):
+        return 'hold'
+    if not scraper.explicit_closure(text):
+        return 'hold'
+    hashes = published_source_hashes(db, receipt)
+    if not hashes or receipt.get('source_hash') in hashes:
+        return 'hold'  # unchanged text is a reclassification, not a publisher edit
+    if len(prior) > 1 and not scraper.all_positions_signal(text):
+        return 'hold'  # one closed vacancy must not remove its siblings
+    return 'delete'
+
+
+async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
+                          parsed=None, prefiltered=False, batch_failure=None):
+    set_stage('parse')
+    message = SimpleNamespace(id=receipt['message_id'],raw_text=receipt['raw_text'],date=datetime.fromisoformat(receipt['posted_at'].replace('Z','+00:00')))
+    text = message.raw_text
+    records, fallback, error = [], False, None
+    classification, needs_review, review_reasons = None, False, []
+    prior_ids = receipt.get('job_ids') or []
+
+    def held(reason):
+        set_stage('hold')
+        hold_receipt(db, receipt, reason)
+        return {'outcome':'held','jobs':0,'retry':True,'held':True,'reason':reason}
+
+    def use_fallback(reason):
+        nonlocal fallback, error, parsed, records, needs_review, review_reasons
+        fallback, error = True, reason
+        set_stage('fallback')
+        parsed = fallback_post(text)
+        records = job_records(parsed,message,receipt['chat_id'],receipt['channel'],storage,True)
+        # Keep the original readable while AI is unavailable, without marking complete.
+        if not records and scraper.raw_job_allowed(text):
+            records=[scraper.raw_record(message,receipt['chat_id'],receipt['channel'],storage)]
+        needs_review = True
+        review_reasons = list(getattr(parsed,'review_reasons',[]) or [])
+        LOG.warning('AI extraction pending retry (%s)',error)
+
+    # The local gate and a failed batch both avoid any per-message provider call.
+    if prefiltered or not scraper.ingestion_allowed(text):
+        parsed = scraper.ParsedPost(jobs=[])
+    elif batch_failure:
+        use_fallback(batch_failure)
+    elif text.strip():
+        try:
+            if parsed is None:
+                if parser=='regex':
+                    parsed = fallback_post(text)
+                    fallback = True  # Explicit regex mode still leaves AI enrichment pending.
+                else:
+                    parsed = await scraper.parse_jobs(gemini,text)
+            if any(j.is_job_offer and (not j.role_category or not j.title or not j.title.strip()) for j in parsed.jobs):
+                raise ValueError('Incomplete extracted offering')
+            set_stage('records')
+            records = job_records(parsed,message,receipt['chat_id'],receipt['channel'],storage,fallback)
+            if any(j.is_job_offer for j in parsed.jobs) and not records:
+                raise ValueError('No valid grounded offerings')
+            classification = getattr(parsed,'classification',None)
+            needs_review = bool(getattr(parsed,'needs_review',False))
+            review_reasons = list(getattr(parsed,'review_reasons',[]) or [])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            use_fallback(type(exc).__name__)
+
+    if prior_ids and records and len(records) < len(prior_ids):
+        return held('partial_group_change')
+    set_stage('deletion')
+    if prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold':
+        return held('nonoffer_reclassification')
+    if not records and needs_review:
+        return held('review_required')
+
+    needs_pending = bool(needs_review or classification == 'mixed' or fallback)
+    set_stage('commit')
+    try:
+        result = await retry_io(lambda:commit_jobs(db,receipt,records,fallback,error,
+            initial_status='pending' if needs_pending else None))
+    except Exception as exc:
+        if needs_pending and pending_rpc_unavailable(exc):
+            # Fail closed: the old RPC must never publish uncertain jobs as active.
+            return held('pending_rpc_unavailable')
+        raise
+    return {'outcome':result,'jobs':len(records) if result not in {'unchanged','superseded','held'} else 0,
+            'retry':fallback,'needs_review':needs_review,'review_reasons':review_reasons,
+            'classification':classification,'filtered':prefiltered or not scraper.ingestion_allowed(text)}
+
+
+async def ingest_native_message(gemini, db, message, chat_id, channel, dry_run=False, storage='native', parser='hybrid'):
+    if not message.raw_text or not message.raw_text.strip():
+        return 'empty'
+    if dry_run:
+        try:
+            parsed = fallback_post(message.raw_text) if parser=='regex' else await scraper.parse_jobs(gemini,message.raw_text)
+            return 'would_upsert' if job_records(parsed,message,chat_id,channel,storage,parser=='regex') else 'not_job'
+        except Exception:
+            return 'would_upsert_raw' if scraper.raw_job_allowed(message.raw_text) else 'not_job' 
+    try:
+        receipt = await retry_io(lambda:enqueue_post(db,message,chat_id,channel))
+    except Exception:
+        # Persistent workers have a private disk outbox as a second recovery path.
+        # Cron does not advance its source checkpoint when enqueueing fails.
+        await asyncio.to_thread(scraper.queue_record,scraper.raw_record(message,chat_id,channel,storage),storage)
+        raise
+    if receipt['state']=='complete' or datetime.fromisoformat(receipt['next_attempt_at'].replace('Z','+00:00'))>datetime.now(timezone.utc):
+        return 'unchanged'
+    result = await process_receipt(gemini,db,receipt,storage,parser)
+    return 'upserted_raw' if result['retry'] else ('upserted' if result['jobs'] else 'not_job')
+
+
+def review_held(receipt):
+    return str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX)
+
+
+async def drain_inbox(gemini, db, storage, limit=24, budget_seconds=125):
+    now = datetime.now(timezone.utc).isoformat()
+    # Reserve retry capacity so old failures cannot be starved by a busy channel.
+    # Held receipts are fetched but never processed, so they cannot loop forever.
+    retry_rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*').eq('state','retry').lte('next_attempt_at',now).order('next_attempt_at').limit(24).execute())
+    pending_rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*').eq('state','pending').lte('next_attempt_at',now).order('posted_at',desc=True).limit(limit).execute())
+    held_count = sum(review_held(row) for row in retry_rows.data + pending_rows.data)
+    retries = SimpleNamespace(data=[row for row in retry_rows.data if not review_held(row)][:6])
+    pending = SimpleNamespace(data=[row for row in pending_rows.data if not review_held(row)])
+    candidates = retries.data + pending.data
+
+    # Deterministic local filtering happens before any provider call. Filtered
+    # receipts still commit an empty group so edited offers are removed safely.
+    filtered = [not scraper.ingestion_allowed(row['raw_text']) for row in candidates]
+    parseable = [index for index, is_filtered in enumerate(filtered) if not is_filtered]
+    selected, oversized, batch_chars = [], [], 0
+    for index in parseable:
+        size = len(candidates[index]['raw_text'])
+        # A single post too large for the batch still gets a deterministic
+        # fallback; it must not be deferred forever by the size guard.
+        if size > scraper.BATCH_MAX_CHARS:
+            oversized.append(index)
+            continue
+        if (len(selected) >= scraper.BATCH_MAX_POSTS
+                or batch_chars + size > scraper.BATCH_MAX_CHARS):
+            break
+        selected.append(index)
+        batch_chars += size
+    deferred_limit = len(parseable) - len(selected) - len(oversized)
+
+    parsed_results, batch_failure = {}, None
+    if selected:
+        try:
+            parsed_results = await scraper.parse_jobs_batch(
+                gemini, [candidates[index]['raw_text'] for index in selected])
+        except Exception as exc:
+            batch_failure = type(exc).__name__
+
+    gate=asyncio.Semaphore(3)
+    async def process(receipt, *, parsed=None, is_filtered=False, failure=None):
+        async with gate:
+            token = _STAGE.set('unknown')
+            try:
+                return await process_receipt(gemini,db,receipt,storage,parsed=parsed,
+                    prefiltered=is_filtered,batch_failure=failure)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                stage = _STAGE.get()
+                if stage not in DIAGNOSTIC_STAGES:
+                    stage = 'unknown'
+                LOG.warning('Inbox write remains pending (stage=%s, %s)',stage,type(exc).__name__)
+                await record_failed_receipt(db,receipt,exc)
+                return {'outcome':'failed','jobs':0,'retry':True}
+            finally:
+                _STAGE.reset(token)
+
+    tasks=[]
+    for index, receipt in enumerate(candidates):
+        if filtered[index]:
+            tasks.append(asyncio.create_task(process(receipt, is_filtered=True)))
+    for order, index in enumerate(selected):
+        failure = batch_failure
+        if failure is None and order not in parsed_results:
+            failure = 'MissingBatchResult'
+        tasks.append(asyncio.create_task(process(candidates[index],
+            parsed=parsed_results.get(order), failure=failure)))
+    for index in oversized:
+        tasks.append(asyncio.create_task(process(candidates[index],
+            failure='InputExceedsBatchLimit')))
+    done,pending_tasks=set(),set()
+    try:
+        if tasks:
+            done,pending_tasks=await asyncio.wait(tasks,timeout=budget_seconds)
+        outcomes=[task.result() for task in done]
+    finally:
+        # Leave unfinished receipts durable and due for the next run. A normal
+        # backlog is not a failed sync and must not exhaust the function deadline.
+        for task in tasks:
+            if not task.done():task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+    return {'processed':len(outcomes),'jobs':sum(o['jobs'] for o in outcomes),
+            'retrying':sum(o['retry'] for o in outcomes),'failed':sum(o['outcome']=='failed' for o in outcomes),
+            'deferred':len(pending_tasks)+deferred_limit,'review_held':held_count+sum(o.get('held',False) for o in outcomes),
+            'filtered':sum(o.get('filtered',False) for o in outcomes),
+            'batched':len(selected),'batch_error':batch_failure}
