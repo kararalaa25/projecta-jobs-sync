@@ -18,7 +18,7 @@ import httpx
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 from iraq_taxonomy import GOVERNORATES,ROLE_IDS,locations,classify_roles,CATALOG,employment_type
 from weakref import WeakKeyDictionary
@@ -272,7 +272,7 @@ Return one JSON object shaped {"posts": [{"index": integer, "jobs": [...],
 "review_reasons": [...]}, ...]}. Emit exactly one posts entry for every input
 index, in the same order. Never merge posts, copy excerpts between them, or skip
 an index. Every source_text must be an exact contiguous excerpt of that index's
-text alone. Missing or duplicated indexes are invalid.
+text alone. A malformed entry is skipped without changing the others.
 """
 
 
@@ -518,33 +518,47 @@ class BatchPost(ParsedPost):
     index: int = Field(ge=0, le=31)
 
 
-class ParsedBatch(BaseModel):
+class BatchEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    posts: list[BatchPost] = Field(max_length=32)
+    posts: list[dict[str, Any]]
 
 
-BATCH_MAX_POSTS = 32
+BATCH_MAX_POSTS = 15
 BATCH_MAX_CHARS = 60000
 
 
-async def parse_jobs_batch(client, texts: list[str]) -> dict[int, ParsedPost]:
-    """Extract a whole sync run in one provider call, keyed by input index."""
+def map_batch_items(items, texts: list[str]) -> tuple[dict[int, ParsedPost], dict[int, str]]:
+    """Validate each provider item alone so one bad result cannot drop its peers."""
+    parsed, errors = {}, {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get('index'))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= index < len(texts) or index in parsed or index in errors:
+            continue
+        try:
+            post = BatchPost.model_validate({**item, 'index': index})
+            single = ParsedPost(**post.model_dump(exclude={'index'}))
+            parsed[index] = _validate_parsed_post(single, texts[index])
+        except Exception as exc:
+            errors[index] = type(exc).__name__
+    return parsed, errors
+
+
+async def parse_jobs_batch(client, texts: list[str]) -> tuple[dict[int, ParsedPost], dict[int, str]]:
+    """Extract up to 15 posts in one provider call, keyed by input index."""
     if not texts:
-        return {}
+        return {}, {}
     if len(texts) > BATCH_MAX_POSTS:
         raise ValueError("Batch exceeds the post limit")
     payload = json.dumps([{"index": index, "text": text}
                           for index, text in enumerate(texts)], ensure_ascii=False)
-    result = await _parse_schema(client, payload, ParsedBatch, BATCH_PROMPT,
+    result = await _parse_schema(client, payload, BatchEnvelope, BATCH_PROMPT,
                                  max_chars=BATCH_MAX_CHARS)
-    indexes = [post.index for post in result.posts]
-    if len(set(indexes)) != len(indexes) or set(indexes) != set(range(len(texts))):
-        raise ValueError("Batch indexes incomplete or duplicated")
-    parsed = {}
-    for post in result.posts:
-        single = ParsedPost(**post.model_dump(exclude={"index"}))
-        parsed[post.index] = _validate_parsed_post(single, texts[post.index])
-    return parsed
+    return map_batch_items(result.posts, texts)
 
 
 def text_hash(text: str) -> str:

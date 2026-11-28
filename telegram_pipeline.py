@@ -8,7 +8,7 @@ import contextvars
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
@@ -16,6 +16,30 @@ import telegram_scraper as scraper
 
 LOG = logging.getLogger('telegram_pipeline')
 PARSER_VERSION = 3
+BATCH_SIZE = 15
+BATCH_MAX_AGE = timedelta(hours=2)
+
+
+def _queued_at(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except (TypeError, ValueError):
+        return None
+
+
+def batch_due(rows, now=None):
+    """Publish at 15 queued posts or when the oldest queue item is 2h old.
+
+    Live schema mapping: queued_at is observed_at, processed is state='complete'.
+    """
+    if not rows:
+        return False, 0
+    now = now or datetime.now(timezone.utc)
+    stamps = [stamp for stamp in (_queued_at(row.get('observed_at')) for row in rows) if stamp]
+    age = max(0, int((now - min(stamps)).total_seconds())) if stamps else 0
+    return len(rows) >= BATCH_SIZE or age >= BATCH_MAX_AGE.total_seconds(), age
 
 DIAGNOSTIC_PREFIX = 'failed:'
 DIAGNOSTIC_STAGES = frozenset({'parse','records','fallback','hold','deletion','commit'})
@@ -362,16 +386,20 @@ def review_held(receipt):
     return str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX)
 
 
-async def drain_inbox(gemini, db, storage, limit=24, budget_seconds=125):
+async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125):
     now = datetime.now(timezone.utc).isoformat()
-    # Reserve retry capacity so old failures cannot be starved by a busy channel.
-    # Held receipts are fetched but never processed, so they cannot loop forever.
-    retry_rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*').eq('state','retry').lte('next_attempt_at',now).order('next_attempt_at').limit(24).execute())
-    pending_rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*').eq('state','pending').lte('next_attempt_at',now).order('posted_at',desc=True).limit(limit).execute())
-    held_count = sum(review_held(row) for row in retry_rows.data + pending_rows.data)
-    retries = SimpleNamespace(data=[row for row in retry_rows.data if not review_held(row)][:6])
-    pending = SimpleNamespace(data=[row for row in pending_rows.data if not review_held(row)])
-    candidates = retries.data + pending.data
+    # Live-schema mapping: queued == pending/retry and due; queued_at == observed_at.
+    rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*')
+        .in_('state',['pending','retry']).lte('next_attempt_at',now)
+        .order('observed_at').limit(limit).execute())
+    held_count = sum(review_held(row) for row in rows.data)
+    candidates = [row for row in rows.data if not review_held(row)]
+    due, oldest_age = batch_due(candidates)
+    if not due:
+        LOG.info('Inbox below threshold: queued=%d oldest_age_seconds=%d',len(candidates),oldest_age)
+        return {'status':'below_threshold','queued':len(candidates),'oldest_age_seconds':oldest_age,
+                'processed':0,'jobs':0,'retrying':0,'failed':0,'deferred':0,
+                'review_held':held_count,'filtered':0,'batched':0,'batch_error':None}
 
     # Deterministic local filtering happens before any provider call. Filtered
     # receipts still commit an empty group so edited offers are removed safely.
@@ -392,10 +420,10 @@ async def drain_inbox(gemini, db, storage, limit=24, budget_seconds=125):
         batch_chars += size
     deferred_limit = len(parseable) - len(selected) - len(oversized)
 
-    parsed_results, batch_failure = {}, None
+    parsed_results, batch_errors, batch_failure = {}, {}, None
     if selected:
         try:
-            parsed_results = await scraper.parse_jobs_batch(
+            parsed_results, batch_errors = await scraper.parse_jobs_batch(
                 gemini, [candidates[index]['raw_text'] for index in selected])
         except Exception as exc:
             batch_failure = type(exc).__name__
@@ -424,7 +452,7 @@ async def drain_inbox(gemini, db, storage, limit=24, budget_seconds=125):
         if filtered[index]:
             tasks.append(asyncio.create_task(process(receipt, is_filtered=True)))
     for order, index in enumerate(selected):
-        failure = batch_failure
+        failure = batch_errors.get(order) or batch_failure
         if failure is None and order not in parsed_results:
             failure = 'MissingBatchResult'
         tasks.append(asyncio.create_task(process(candidates[index],
@@ -447,4 +475,4 @@ async def drain_inbox(gemini, db, storage, limit=24, budget_seconds=125):
             'retrying':sum(o['retry'] for o in outcomes),'failed':sum(o['outcome']=='failed' for o in outcomes),
             'deferred':len(pending_tasks)+deferred_limit,'review_held':held_count+sum(o.get('held',False) for o in outcomes),
             'filtered':sum(o.get('filtered',False) for o in outcomes),
-            'batched':len(selected),'batch_error':batch_failure}
+            'batched':len(selected),'batch_error':batch_failure,'batch_errors':len(batch_errors)}

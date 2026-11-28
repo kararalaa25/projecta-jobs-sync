@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
+import prefilter
 import telegram_scraper as scraper
 from telethon import events
 
@@ -110,7 +111,10 @@ async def store_changed_posts(db, posts, chat_id, source, storage):
     from telegram_pipeline import enqueue_post, retry_io
     counts = {'inserted': 0, 'updated': 0, 'unchanged': 0, 'filtered': 0, 'queued': 0}
     for post in posts:
-        # Save even filtered edits: an offer changed into a non-offer must be removed.
+        if not prefilter.is_job_candidate(post.raw_text or ''):
+            counts['filtered'] += 1
+            continue
+        # The RPC is idempotent on message_key and queues changed posts again.
         receipt = await retry_io(lambda: enqueue_post(db,post,chat_id,source))
         if receipt['state']=='complete':
             counts['unchanged'] += 1
