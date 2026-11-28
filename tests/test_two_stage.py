@@ -82,6 +82,12 @@ class BatchMappingTest(unittest.TestCase):
             def lte(self, *args):
                 return self
 
+            def lt(self, *args):
+                return self
+
+            def or_(self, *args):
+                return self
+
             def order(self, *args):
                 return self
 

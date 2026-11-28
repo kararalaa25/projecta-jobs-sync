@@ -251,7 +251,7 @@ async def listen(client, gemini, db, channels, storage, parser='hybrid', catchup
             try:
                 await asyncio.to_thread(scraper.replay_outbox, db, storage)
                 from telegram_pipeline import drain_inbox
-                await drain_inbox(gemini,db,storage,limit=12)
+                await drain_inbox(gemini,db,storage)
                 # Checkpoints also cover reconnects/outages beyond the last 100 posts.
                 for entity in entities:
                     key = sources[entity.id]

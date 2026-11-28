@@ -436,15 +436,15 @@ def validate_shared_context(text: str, jobs: list[ExtractedJob], contexts: list[
 
 
 def resolve_classification(parsed: ParsedPost, text: str) -> None:
-    """Derive a consistent post classification from grounded entries."""
+    """Derive a consistent classification; conflicts are review flags, not errors."""
     effective: list[str] = []
     for job in parsed.jobs:
         if job.disposition is None:
             effective.append("job_offer" if job.is_job_offer else "ignore")
             continue
         if (job.disposition == "job_offer") != job.is_job_offer:
-            raise ValueError("Contradictory classification")
-        effective.append(job.disposition)
+            add_review_reason(parsed, "classification_conflict")
+        effective.append("job_offer" if job.is_job_offer else job.disposition)
     vacancies = effective.count("job_offer")
     others = len(effective) - vacancies
     if vacancies and others:
@@ -457,9 +457,9 @@ def resolve_classification(parsed: ParsedPost, text: str) -> None:
         derived = "ignore"
     stated = parsed.classification
     if stated == "job_offer" and derived in ("marketplace_item", "ignore"):
-        raise ValueError("Contradictory classification")
+        add_review_reason(parsed, "classification_conflict")
     if stated in ("marketplace_item", "ignore") and derived in ("job_offer", "mixed"):
-        raise ValueError("Contradictory classification")
+        add_review_reason(parsed, "classification_conflict")
     if stated == "mixed":
         derived = "mixed"
     parsed.classification = derived
@@ -471,18 +471,25 @@ def resolve_classification(parsed: ParsedPost, text: str) -> None:
 
 
 def _validate_parsed_post(result: ParsedPost, text: str) -> ParsedPost:
-    """Ground and normalize one provider result against its source post."""
-    # Hallucinated excerpts must never be persisted.
-    if any(job.source_text not in text for job in result.jobs):
-        raise ValueError("Ungrounded job excerpt")
+    """Ground one provider result; keep valid entries and flag the rest for review."""
+    # Hallucinated excerpts must never be persisted, but must not drop peers.
+    grounded = [job for job in result.jobs if job.source_text in text]
+    if len(grounded) != len(result.jobs):
+        add_review_reason(result, 'ungrounded_excerpt')
+    result.jobs = grounded
+    contexts = []
     for context in result.shared_context:
-        if not context or context not in text:
-            raise ValueError("Ungrounded shared context")
-        # Shared context must be outside every individual offer's excerpt.
         start = text.find(context)
+        if not context or start < 0:
+            add_review_reason(result, 'ungrounded_shared_context')
+            continue
+        # Shared context must be outside every individual offer's excerpt.
         if any(start < text.find(j.source_text) + len(j.source_text)
                and start + len(context) > text.find(j.source_text) for j in result.jobs):
-            raise ValueError("Shared context overlaps a job")
+            add_review_reason(result, 'shared_context_overlap')
+            continue
+        contexts.append(context)
+    result.shared_context = contexts
     sections = explicit_job_sections(text)
     # Only hiring sections must be covered. A numbered marketplace/rental
     # section in a mixed post is deliberately not a required listing.
@@ -495,10 +502,10 @@ def _validate_parsed_post(result: ParsedPost, text: str) -> ParsedPost:
             end = start + len(job.source_text)
             matches = {i for i, (left, right) in enumerate(sections) if start < right and end > left}
             if len(matches) > 1:
-                raise ValueError("One extracted job spans multiple numbered offers")
+                add_review_reason(result, 'multi_section_excerpt')
             covered.update(matches)
         if not required.issubset(covered):
-            raise ValueError("Numbered offers missing from extraction")
+            add_review_reason(result, 'incomplete_numbered_offers')
     # Keep source order even when Gemini returns its JSON array in a different order.
     result.jobs.sort(key=lambda job: (text.find(job.source_text), job.role_category or "", job.title or ""))
     resolve_classification(result, text)
@@ -525,6 +532,7 @@ class BatchEnvelope(BaseModel):
 
 BATCH_MAX_POSTS = 15
 BATCH_MAX_CHARS = 60000
+TIMEOUT_CHUNK_SIZE = 5
 
 
 def map_batch_items(items, texts: list[str]) -> tuple[dict[int, ParsedPost], dict[int, str]]:
@@ -548,17 +556,43 @@ def map_batch_items(items, texts: list[str]) -> tuple[dict[int, ParsedPost], dic
     return parsed, errors
 
 
+async def _parse_batch_call(client, texts):
+    payload = json.dumps([{"index": index, "text": text}
+                          for index, text in enumerate(texts)], ensure_ascii=False)
+    result = await _parse_schema(client, payload, BatchEnvelope, BATCH_PROMPT,
+                                 max_chars=BATCH_MAX_CHARS)
+    return map_batch_items(result.posts, texts)
+
+
+async def _parse_after_timeout(client, texts, chunk_size=TIMEOUT_CHUNK_SIZE):
+    """Retry a timed-out batch in smaller calls; a failing item is reported, not raised."""
+    parsed, errors = {}, {}
+    for start in range(0, len(texts), chunk_size):
+        chunk = texts[start:start + chunk_size]
+        try:
+            chunk_parsed, chunk_errors = await _parse_batch_call(client, chunk)
+        except TimeoutError:
+            if len(chunk) == 1:
+                chunk_parsed, chunk_errors = {}, {0: 'TimeoutError'}
+            else:
+                chunk_parsed, chunk_errors = await _parse_after_timeout(client, chunk, 1)
+        for index, value in chunk_parsed.items():
+            parsed[start + index] = value
+        for index, value in chunk_errors.items():
+            errors[start + index] = value
+    return parsed, errors
+
+
 async def parse_jobs_batch(client, texts: list[str]) -> tuple[dict[int, ParsedPost], dict[int, str]]:
     """Extract up to 15 posts in one provider call, keyed by input index."""
     if not texts:
         return {}, {}
     if len(texts) > BATCH_MAX_POSTS:
         raise ValueError("Batch exceeds the post limit")
-    payload = json.dumps([{"index": index, "text": text}
-                          for index, text in enumerate(texts)], ensure_ascii=False)
-    result = await _parse_schema(client, payload, BatchEnvelope, BATCH_PROMPT,
-                                 max_chars=BATCH_MAX_CHARS)
-    return map_batch_items(result.posts, texts)
+    try:
+        return await _parse_batch_call(client, texts)
+    except TimeoutError:
+        return await _parse_after_timeout(client, texts)
 
 
 def text_hash(text: str) -> str:
