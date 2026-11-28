@@ -10,7 +10,22 @@ def employment_type(text):
     value=normalize(text)
     full=bool(re.search(r'دوام\s*كامل|full[\s-]*time',value))
     part=bool(re.search(r'دوام\s*جزئي|part[\s-]*time',value))
-    return None if full==part else 'Part-time' if part else 'Full-time'
+    if full or part:
+        return None if full and part else 'Part-time' if part else 'Full-time'
+    shifts=set()
+    lead=r'(?<!\w)(?:و)?(?:ال|لل|بال|ب|ل)?'
+    for name,pattern in (
+        ('Evening',lead+r'دوام\s*(?:ال)?مسائي|'+lead+r'مناوبه?\s*(?:ال)?مسائيه?|'+lead+r'شفت\s*(?:ال)?مسائي|\bevening(?:\s+shift)?\b'),
+        ('Day',lead+r'دوام\s*(?:ال)?صباحي|'+lead+r'مناوبه?\s*(?:ال)?صباحيه?|'+lead+r'شفت\s*(?:ال)?صباحي|\b(?:morning|day)\s+shift\b'),
+        ('Night',lead+r'دوام\s*(?:ال)?ليلي|'+lead+r'مناوبه?\s*(?:ال)?ليليه?|'+lead+r'شفت\s*(?:ال)?ليلي|\bnight(?:\s+shift)?\b'),
+        ('Shift',lead+r'شفت|'+lead+r'مناوبه?|\bshift\b'),
+    ):
+        if re.search(pattern,value):
+            shifts.add(name)
+    specific=shifts-{'Shift'}
+    if len(specific)==1:
+        return next(iter(specific))
+    return next(iter(shifts)) if len(shifts)==1 else None
 def locations(text):
     value=normalize(text);found=[]
     for governorate in GOVERNORATES:

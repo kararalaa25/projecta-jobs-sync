@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 import telegram_scraper as scraper
 
 LOG = logging.getLogger('telegram_pipeline')
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 BATCH_SIZE = 15
 BATCH_MAX_AGE = timedelta(hours=2)
 MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '5'))
@@ -230,8 +230,8 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
             base = scraper.native_id(chat_id,channel,message.id)
             identity = base if index==0 else str(uuid5(NAMESPACE_URL,f'projecta-jobs:telegram:{scraper.message_key(chat_id,channel,message.id)}:job:{index+1}'))
             schedule = scraper.employment_type(part) or scraper.employment_type(common) or job.employment_type
-            # Marketplace constraint uses locum_temp for contract/internship, not contract.
-            native_schedule = {'Full-time':'full_time','Part-time':'part_time','Contract':'locum_temp','Internship':'locum_temp'}.get(schedule)
+            native_schedule = scraper.native_employment(schedule)
+            salary = job.salary_text if job.salary_text and job.salary_text in scope else scraper.salary_text(part) or scraper.salary_text(common)
             meta = {'phone':part_contacts['contact_phone'],'whatsapp':part_contacts['contact_whatsapp'],'telegram':part_contacts['contact_telegram'],
                     'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
                     'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),
@@ -242,7 +242,7 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
                     'needs_review':bool(getattr(parsed,'needs_review',False) or fallback),
                     'review_reasons':list(getattr(parsed,'review_reasons',[]) or [])}
             records.append({'id':identity,'title':variant_title,'description':description,'role_category':role,
-                            'location_city':city or '', 'salary_range':job.salary_text if job.salary_text and job.salary_text in scope else None,'employment_type':native_schedule,
+                            'location_city':city or '', 'salary_range':salary,'employment_type':native_schedule,
                             'source':'telegram','created_at':message.date.isoformat(),'contact_info':json.dumps(meta,ensure_ascii=False),
                             **scraper.native_contact_fields(part_contacts,storage)})
     return records

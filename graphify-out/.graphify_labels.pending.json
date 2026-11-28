@@ -1,0 +1,15 @@
+{
+  "0": "telegram_scraper.py",
+  "1": "Update",
+  "2": "telegram_sync.py",
+  "3": "telegram_pipeline.py",
+  "4": "FakeQuery",
+  "5": "Query",
+  "6": "env",
+  "7": "map_batch_items",
+  "8": "find_duplicates",
+  "9": "is_job_candidate",
+  "10": "_parse_schema",
+  "11": ".normalize",
+  "12": "closure_normalize"
+}

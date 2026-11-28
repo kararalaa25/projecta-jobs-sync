@@ -39,6 +39,7 @@ _WORKING_MODEL = None
 _DEAD_MODELS = set()
 
 ROLES = Literal["Dentists", "Pharmacists", "Assistants & Techs", "Medical Reps", "Receptionists / Admin", "General Physicians"]
+SCHEDULES = Literal["Full-time", "Part-time", "Contract", "Internship", "Shift", "Day", "Evening", "Night"]
 Disposition = Literal["job_offer", "marketplace_item", "ignore"]
 PostClassification = Literal["job_offer", "mixed", "marketplace_item", "ignore"]
 
@@ -74,6 +75,12 @@ def normalize_employment(value):
         if value.strip().casefold().replace('_', ' ') == candidate.casefold().replace('-', ' '):
             return candidate
     return employment_type(value)
+
+
+def native_employment(value):
+    # Shifts are display metadata only; the live column keeps its narrow enum.
+    return {"Full-time": "full_time", "Part-time": "part_time",
+            "Contract": "locum_temp", "Internship": "locum_temp"}.get(value)
 
 
 def normalize_choice(value, allowed, default=None):
@@ -138,7 +145,7 @@ class ParsedJob(BaseModel):
     contact_phone: str | None = Field(default=None, max_length=100)
     contact_telegram: str | None = Field(default=None, max_length=200)
     salary_text: str | None = Field(default=None, max_length=300)
-    employment_type: Literal["Full-time", "Part-time", "Contract", "Internship"] | None = None
+    employment_type: SCHEDULES | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -846,8 +853,8 @@ def native_record(record: dict, include_contacts=False) -> dict | None:
         }, ensure_ascii=False),
         **({k: record.get(k) for k in ("contact_phone", "contact_telegram", "contact_whatsapp")} if include_contacts else {}),
         # Omit employment_type if unknown, preserving the table's default.
-        **({"employment_type": record["employment_type"].lower().replace("-", "_")}
-           if record["employment_type"] else {}),
+        **({"employment_type": native_employment(record["employment_type"])}
+           if native_employment(record["employment_type"]) else {}),
     }
 
 
@@ -973,18 +980,29 @@ def enrich_contacts(db, message, chat_id, channel, storage):
                                   **({"location_city":matched_locations[0]} if matched_locations else {})}).eq("id", identity).execute()
 
 
+def salary_text(text: str) -> str | None:
+    """Take only a salary explicitly labelled in the post; never infer one."""
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"(?:الراتب|راتب|المرتب|الأجر|اجر)\s*[:：]?\s*([^\n]{1,80})", text)
+    if not match:
+        return None
+    value = re.split(r'\s*(?:للتواصل|اتصل|واتساب|الواتساب|\.|[\d\u0660-\u0669\u06f0-\u06f9]{9,})',
+                     match.group(1), maxsplit=1)[0]
+    return value.strip(' :،,')[:300] or None
+
+
 def regex_job(text: str) -> ParsedJob | None:
     if not raw_job_allowed(text):return None
     matched_roles=classify_roles(text);matched_locations=locations(text)
     if not matched_roles:return None
     label=next(r["ar"] for r in CATALOG["roles"] if r["id"]==matched_roles[0])
     schedule=employment_type(text)
-    salary=re.search(r"(?:الراتب|راتب|المرتب)\s*[:：]?\s*([^\n]{1,80})",text)
     contacts=extract_contacts(text)
     return ParsedJob(is_job_offer=True,title="فرصة عمل — "+label,company_name=None,
                      city=matched_locations[0] if matched_locations else None,role_category=matched_roles[0],
                      contact_phone=contacts["contact_phone"],contact_telegram=contacts["contact_telegram"],
-                     salary_text=salary.group(1).strip() if salary else None,employment_type=schedule)
+                     salary_text=salary_text(text),employment_type=schedule)
 
 
 def store_batch(db,records,storage,ignore_duplicates=False):
