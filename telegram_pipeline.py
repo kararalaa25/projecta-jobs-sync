@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
@@ -21,6 +22,10 @@ BATCH_SIZE = 15
 BATCH_MAX_AGE = timedelta(hours=2)
 MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '5'))
 FUTURE_DUE = '9999-12-31T23:59:59+00:00'
+RETRY_SLOT_CAP = 5
+DEDUP_WINDOW = timedelta(days=7)
+DEDUP_SCAN_LIMIT = 500
+MAX_SPLIT_OFFERS = 20
 
 
 def retry_due(attempts, now=None):
@@ -49,6 +54,51 @@ def batch_due(rows, now=None):
     stamps = [stamp for stamp in (_queued_at(row.get('observed_at')) for row in rows) if stamp]
     age = max(0, int((now - min(stamps)).total_seconds())) if stamps else 0
     return len(rows) >= BATCH_SIZE or age >= BATCH_MAX_AGE.total_seconds(), age
+
+
+def find_duplicates(candidates, prior_rows, now=None):
+    """Oldest wins across channels: normalized text, with a coarse role/place/contact key."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - DEDUP_WINDOW
+    keys = {row['message_key'] for row in candidates}
+    seen = {}  # signature hash -> [(message_key, normalized text)]
+
+    def signatures(row):
+        text = row['raw_text']
+        return (scraper.dedup_hash(text), scraper.coarse_dedup_hash(text)), scraper.content_signature(text)
+
+    def index(rows):
+        for row in sorted(rows, key=lambda item: str(item.get('observed_at') or '')):
+            observed = _queued_at(row.get('observed_at'))
+            if observed is None or observed < cutoff:
+                continue
+            hashes, text = signatures(row)
+            for value in hashes:
+                if value:
+                    seen.setdefault(value, []).append((row['message_key'], text))
+
+    index([row for row in prior_rows
+           if row.get('state') == 'complete' and row.get('message_key') not in keys])
+    duplicates = {}
+    for row in sorted(candidates, key=lambda item: str(item.get('observed_at') or '')):
+        hashes, text = signatures(row)
+        original = None
+        for value in hashes:
+            for other_key, other_text in seen.get(value, []):
+                # A shared phone and city alone must not collapse distinct offers.
+                if other_key != row['message_key'] and SequenceMatcher(
+                        None, text, other_text).ratio() >= 0.85:
+                    original = other_key
+                    break
+            if original:
+                break
+        if original:
+            duplicates[row['message_key']] = f'duplicate:of:{original}'
+            continue
+        for value in hashes:
+            if value:
+                seen.setdefault(value, []).append((row['message_key'], text))
+    return duplicates
 
 DIAGNOSTIC_PREFIX = 'failed:'
 DIAGNOSTIC_STAGES = frozenset({'parse','records','fallback','hold','deletion','commit'})
@@ -149,41 +199,52 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
         if not job.is_job_offer or job.disposition in ('marketplace_item', 'ignore'):
             continue
         section = job.source_text.strip()
-        scope = section + '\n' + common
         contacts = {key: local[key] or shared_contacts[key] for key in local}
         roles = scraper.classify_roles(job.title or '') or scraper.classify_roles(section)
         role_categories = list(dict.fromkeys(r for r in [*roles, job.role_category] if r))
-        role = role_categories[0] if role_categories else ''
         title = (job.title or next((line.strip() for line in section.splitlines() if line.strip()), 'فرصة عمل')).strip()[:200]
         if len(role_categories) != 1 or not job.title or not job.title.strip():
             scraper.add_review_reason(parsed, 'unknown_specialty')
         places = scraper.locations(section) or scraper.locations(common)
-        city = places[0] if places else (job.city if job.city in [g['id'] for g in scraper.GOVERNORATES] else '')
-        description = section + ('\n\n' + common if common else '')
-        # Don't multiply identical extractions, but keep same-role distinct offers.
-        fingerprint = (section,role,job.company_name,job.city,job.salary_text,job.employment_type)
-        if fingerprint in seen:
-            continue
-        seen.add(fingerprint)
-        index = len(records)
-        base = scraper.native_id(chat_id,channel,message.id)
-        identity = base if index==0 else str(uuid5(NAMESPACE_URL,f'projecta-jobs:telegram:{scraper.message_key(chat_id,channel,message.id)}:job:{index+1}'))
-        schedule = scraper.employment_type(section) or scraper.employment_type(common) or job.employment_type
-        # Marketplace constraint uses locum_temp for contract/internship, not contract.
-        native_schedule = {'Full-time':'full_time','Part-time':'part_time','Contract':'locum_temp','Internship':'locum_temp'}.get(schedule)
-        meta = {'phone':contacts['contact_phone'],'whatsapp':contacts['contact_whatsapp'],'telegram':contacts['contact_telegram'],
-                'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
-                'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),
-                'source_text_hash':scraper.text_hash(message.raw_text),'source_posted_at':message.date.isoformat(),
-                'role_category':role,'role_categories':role_categories,'governorate':city or None,'governorates':places or ([city] if city else []),
-                'employment_type':schedule,'parsing_status':'retry' if fallback else 'parsed','parser_version':PARSER_VERSION,'job_index':index+1,
-                'classification':getattr(parsed,'classification',None),'disposition':job.disposition,
-                'needs_review':bool(getattr(parsed,'needs_review',False) or fallback),
-                'review_reasons':list(getattr(parsed,'review_reasons',[]) or [])}
-        records.append({'id':identity,'title':title,'description':description,'role_category':role,
-                        'location_city':city or '', 'salary_range':job.salary_text if job.salary_text and job.salary_text in scope else None,'employment_type':native_schedule,
-                        'source':'telegram','created_at':message.date.isoformat(),'contact_info':json.dumps(meta,ensure_ascii=False),
-                        **scraper.native_contact_fields(contacts,storage)})
+        default_city = places[0] if places else (job.city if job.city in [g['id'] for g in scraper.GOVERNORATES] else '')
+        # One LLM job may bundle several roles/cities; publish each as its own offer.
+        count = min(MAX_SPLIT_OFFERS, max(len(role_categories), len(places), 1))
+        for offset in range(count):
+            role = role_categories[offset % len(role_categories)] if role_categories else ''
+            city = places[offset % len(places)] if places else default_city
+            lines = [line.strip() for line in section.splitlines()
+                     if line.strip() and role in scraper.classify_roles(line)]
+            part = lines[0] if lines else section
+            scope = part + ('\n' + common if common else '')
+            part_contacts = scraper.extract_contacts(part) if part != section else contacts
+            part_contacts = {key: part_contacts[key] or contacts[key] for key in contacts}
+            part_places = scraper.locations(part) or ([city] if city else [])
+            variant_title = part[:200] if count > 1 and lines else title
+            description = part + ('\n\n' + common if common else '')
+            # Don't multiply identical extractions, but keep same-role distinct offers.
+            fingerprint = (part,role,city,job.company_name,job.salary_text,job.employment_type)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            index = len(records)
+            base = scraper.native_id(chat_id,channel,message.id)
+            identity = base if index==0 else str(uuid5(NAMESPACE_URL,f'projecta-jobs:telegram:{scraper.message_key(chat_id,channel,message.id)}:job:{index+1}'))
+            schedule = scraper.employment_type(part) or scraper.employment_type(common) or job.employment_type
+            # Marketplace constraint uses locum_temp for contract/internship, not contract.
+            native_schedule = {'Full-time':'full_time','Part-time':'part_time','Contract':'locum_temp','Internship':'locum_temp'}.get(schedule)
+            meta = {'phone':part_contacts['contact_phone'],'whatsapp':part_contacts['contact_whatsapp'],'telegram':part_contacts['contact_telegram'],
+                    'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
+                    'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),
+                    'source_text_hash':scraper.text_hash(message.raw_text),'source_posted_at':message.date.isoformat(),
+                    'role_category':role,'role_categories':[role] if role else [],'governorate':city or None,'governorates':part_places,
+                    'employment_type':schedule,'parsing_status':'retry' if fallback else 'parsed','parser_version':PARSER_VERSION,'job_index':index+1,
+                    'classification':getattr(parsed,'classification',None),'disposition':job.disposition,
+                    'needs_review':bool(getattr(parsed,'needs_review',False) or fallback),
+                    'review_reasons':list(getattr(parsed,'review_reasons',[]) or [])}
+            records.append({'id':identity,'title':variant_title,'description':description,'role_category':role,
+                            'location_city':city or '', 'salary_range':job.salary_text if job.salary_text and job.salary_text in scope else None,'employment_type':native_schedule,
+                            'source':'telegram','created_at':message.date.isoformat(),'contact_info':json.dumps(meta,ensure_ascii=False),
+                            **scraper.native_contact_fields(part_contacts,storage)})
     return records
 
 
@@ -206,12 +267,6 @@ def set_stage(stage):
         _STAGE.set(stage)
 
 
-def diagnostic_category(exc):
-    """Sanitized exception class only; never exception text or post content."""
-    name = ''.join(ch for ch in type(exc).__name__ if ch.isascii() and (ch.isalnum() or ch == '_'))
-    return (name or 'Exception')[:48]
-
-
 async def record_failed_receipt(db, receipt, exc):
     """Attach sanitized stage/category to a failed receipt, without interrupting ingestion."""
     try:
@@ -220,7 +275,7 @@ async def record_failed_receipt(db, receipt, exc):
         stage = _STAGE.get()
         if stage not in DIAGNOSTIC_STAGES:
             stage = 'unknown'
-        error = f'{DIAGNOSTIC_PREFIX}{stage}:{diagnostic_category(exc)}'
+        error = f'{DIAGNOSTIC_PREFIX}{stage}:{scraper.validation_detail(exc)}'
         attempts, due, value = retry_state(receipt, error)
         now = datetime.now(timezone.utc).isoformat()
 
@@ -308,7 +363,13 @@ def deletion_decision(db, receipt, text, records):
 
 
 async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
-                          parsed=None, prefiltered=False, batch_failure=None):
+                          parsed=None, prefiltered=False, batch_failure=None, duplicate=None):
+    if receipt.get('state') == 'complete':
+        return {'outcome':'unchanged','jobs':0,'retry':False,'filtered':False}
+    if duplicate:
+        set_stage('commit')
+        result = await retry_io(lambda:commit_jobs(db,receipt,[],False,duplicate))
+        return {'outcome':result,'jobs':0,'retry':False,'duplicate':True,'filtered':False}
     set_stage('parse')
     message = SimpleNamespace(id=receipt['message_id'],raw_text=receipt['raw_text'],
                               date=_queued_at(receipt.get('posted_at')) or datetime.now(timezone.utc))
@@ -328,12 +389,12 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         set_stage('fallback')
         parsed = fallback_post(text)
         records = job_records(parsed,message,receipt['chat_id'],receipt['channel'],storage,True)
-        # Keep the original readable while AI is unavailable, without marking complete.
+        # Keep the original readable while AI is unavailable; publish it now.
         if not records and scraper.raw_job_allowed(text):
             records=[scraper.raw_record(message,receipt['chat_id'],receipt['channel'],storage)]
         needs_review = True
         review_reasons = list(getattr(parsed,'review_reasons',[]) or [])
-        LOG.warning('AI extraction pending retry (%s)',error)
+        LOG.warning('AI extraction unavailable; publishing fallback (%s)',error)
 
     # The local gate and a failed batch both avoid any per-message provider call.
     if prefiltered or not scraper.ingestion_allowed(text):
@@ -359,7 +420,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            use_fallback(type(exc).__name__)
+            use_fallback(scraper.validation_detail(exc))
 
     if prior_ids and records and len(records) < len(prior_ids):
         return held('partial_group_change')
@@ -367,12 +428,17 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     if prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold':
         return held('nonoffer_reclassification')
     if not records and needs_review:
-        return held('review_required')
+        set_stage('commit')
+        reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
+        result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason))
+        return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
+                'review_reasons':review_reasons,'filtered':prefiltered or not scraper.ingestion_allowed(text)}
 
     needs_pending = bool(needs_review or classification == 'mixed' or fallback)
     set_stage('commit')
     try:
-        result = await retry_io(lambda:commit_jobs(db,receipt,records,fallback,error,
+        # Publish in this run; uncertain records are inserted as pending, not retried.
+        result = await retry_io(lambda:commit_jobs(db,receipt,records,False,error,
             initial_status='pending' if needs_pending else None))
     except Exception as exc:
         if needs_pending and pending_rpc_unavailable(exc):
@@ -412,30 +478,49 @@ def review_held(receipt):
 
 
 async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125):
-    now = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
     # One global queue across all channels: never group or cap by channel.
-    # Live-schema mapping: queued == pending/retry and due; queued_at == observed_at.
-    rows = await retry_io(lambda:db.table('telegram_ingestion_messages').select('*')
-        .in_('state',['pending','retry']).lte('next_attempt_at',now)
-        .lt('attempts',MAX_ATTEMPTS)
-        .or_('error_type.is.null,error_type.not.like.review:%')
-        .order('observed_at').limit(limit).execute())
-    held_count = sum(review_held(row) for row in rows.data)
-    candidates = [row for row in rows.data if not review_held(row)]
-    due, oldest_age = batch_due(candidates)
+    # Fresh pending posts go first; legacy retries take only a bounded slot count.
+    def query(state, cap):
+        return (db.table('telegram_ingestion_messages').select('*')
+            .in_('state',[state]).lte('next_attempt_at',now)
+            .lt('attempts',MAX_ATTEMPTS)
+            .or_('error_type.is.null,error_type.not.like.review:%')
+            .order('observed_at').limit(cap).execute())
+
+    pending = await retry_io(lambda:query('pending',limit))
+    retries = await retry_io(lambda:query('retry',RETRY_SLOT_CAP))
+    rows, seen_keys = [], set()
+    for result in (pending, retries):
+        for row in result.data:
+            if row['message_key'] not in seen_keys:
+                seen_keys.add(row['message_key'])
+                rows.append(row)
+    held_count = sum(review_held(row) for row in rows)
+    candidates = [row for row in rows if not review_held(row)]
+    due, oldest_age = batch_due(candidates, now_dt)
     if not due:
         LOG.info('Inbox below threshold: queued=%d oldest_age_seconds=%d',len(candidates),oldest_age)
         return {'status':'below_threshold','queued':len(candidates),'oldest_age_seconds':oldest_age,
                 'processed':0,'jobs':0,'retrying':0,'failed':0,'deferred':0,
-                'review_held':held_count,'filtered':0,'batched':0,'batch_error':None}
+                'review_held':held_count,'filtered':0,'batched':0,'batch_error':None,'duplicates':0}
+
+    # Skip cross-channel reposts before any provider call; the oldest wins.
+    prior = await retry_io(lambda:db.table('telegram_ingestion_messages')
+        .select('message_key,raw_text,observed_at,channel')
+        .in_('state',['complete']).order('observed_at',desc=True)
+        .limit(DEDUP_SCAN_LIMIT).execute())
+    duplicates = find_duplicates(candidates, prior.data, now_dt)
+    active = [row for row in candidates if row['message_key'] not in duplicates]
 
     # Deterministic local filtering happens before any provider call. Filtered
     # receipts still commit an empty group so edited offers are removed safely.
-    filtered = [not scraper.ingestion_allowed(row['raw_text']) for row in candidates]
+    filtered = [not scraper.ingestion_allowed(row['raw_text']) for row in active]
     parseable = [index for index, is_filtered in enumerate(filtered) if not is_filtered]
     selected, oversized, batch_chars = [], [], 0
     for index in parseable:
-        size = len(candidates[index]['raw_text'])
+        size = len(active[index]['raw_text'])
         # A single post too large for the batch still gets a deterministic
         # fallback; it must not be deferred forever by the size guard.
         if size > scraper.BATCH_MAX_CHARS:
@@ -452,17 +537,17 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125)
     if selected:
         try:
             parsed_results, batch_errors = await scraper.parse_jobs_batch(
-                gemini, [candidates[index]['raw_text'] for index in selected])
+                gemini, [active[index]['raw_text'] for index in selected])
         except Exception as exc:
             batch_failure = type(exc).__name__
 
     gate=asyncio.Semaphore(3)
-    async def process(receipt, *, parsed=None, is_filtered=False, failure=None):
+    async def process(receipt, *, parsed=None, is_filtered=False, failure=None, duplicate=None):
         async with gate:
             token = _STAGE.set('unknown')
             try:
                 return await process_receipt(gemini,db,receipt,storage,parsed=parsed,
-                    prefiltered=is_filtered,batch_failure=failure)
+                    prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -476,18 +561,22 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125)
                 _STAGE.reset(token)
 
     tasks=[]
-    for index, receipt in enumerate(candidates):
+    for index, receipt in enumerate(active):
         if filtered[index]:
             tasks.append(asyncio.create_task(process(receipt, is_filtered=True)))
     for order, index in enumerate(selected):
         failure = batch_errors.get(order) or batch_failure
         if failure is None and order not in parsed_results:
             failure = 'MissingBatchResult'
-        tasks.append(asyncio.create_task(process(candidates[index],
+        tasks.append(asyncio.create_task(process(active[index],
             parsed=parsed_results.get(order), failure=failure)))
     for index in oversized:
-        tasks.append(asyncio.create_task(process(candidates[index],
+        tasks.append(asyncio.create_task(process(active[index],
             failure='InputExceedsBatchLimit')))
+    for receipt in candidates:
+        if receipt['message_key'] in duplicates:
+            tasks.append(asyncio.create_task(process(receipt,
+                duplicate=duplicates[receipt['message_key']])))
     done,pending_tasks=set(),set()
     try:
         if tasks:
@@ -503,4 +592,5 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125)
             'retrying':sum(o['retry'] for o in outcomes),'failed':sum(o['outcome']=='failed' for o in outcomes),
             'deferred':len(pending_tasks)+deferred_limit,'review_held':held_count+sum(o.get('held',False) for o in outcomes),
             'filtered':sum(o.get('filtered',False) for o in outcomes),
-            'batched':len(selected),'batch_error':batch_failure,'batch_errors':len(batch_errors)}
+            'batched':len(selected),'batch_error':batch_failure,'batch_errors':len(batch_errors),
+            'duplicates':len(duplicates)}

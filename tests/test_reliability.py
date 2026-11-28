@@ -14,8 +14,9 @@ TEXT = 'مطلوب صيدلي ومساعد أسنان في بغداد والكر
 
 def due_row(index, age_minutes=1, channel='chan-a', attempts=0):
     posted = datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+    text = TEXT.replace('07901234567', f'0790{index:07d}')
     return {'message_key': f'{channel}:{index}', 'channel': channel, 'message_id': index,
-            'chat_id': -10000000000 + index, 'raw_text': TEXT, 'posted_at': posted.isoformat(),
+            'chat_id': -10000000000 + index, 'raw_text': text, 'posted_at': posted.isoformat(),
             'observed_at': posted.isoformat(), 'source_hash': f'hash-{index}',
             'attempts': attempts, 'state': 'pending'}
 
@@ -49,7 +50,7 @@ class Query:
         self.log.append(('or_', args))
         return self
 
-    def order(self, *args):
+    def order(self, *args, **kwargs):
         return self
 
     def limit(self, *args):
@@ -223,10 +224,11 @@ class MultiRoleValidationTest(unittest.TestCase):
         message = SimpleNamespace(id=7, raw_text=text,
                                   date=datetime.now(timezone.utc))
         records = pipeline.job_records(parsed, message, -1001, 'chan-a', 'native')
-        self.assertEqual(len(records), 1)
-        meta = json.loads(records[0]['contact_info'])
-        self.assertIn('Baghdad', meta['governorates'])
-        self.assertGreaterEqual(len(meta['role_categories']), 2)
+        self.assertEqual(len(records), 2)
+        metas = [json.loads(record['contact_info']) for record in records]
+        self.assertEqual({m['governorate'] for m in metas}, {'Baghdad', 'Karbala'})
+        self.assertEqual({m['role_category'] for m in metas},
+                         {'Pharmacists', 'Assistants & Techs'})
 
 
 if __name__ == '__main__':

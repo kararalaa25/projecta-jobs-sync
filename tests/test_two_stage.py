@@ -88,7 +88,7 @@ class BatchMappingTest(unittest.TestCase):
             def or_(self, *args):
                 return self
 
-            def order(self, *args):
+            def order(self, *args, **kwargs):
                 return self
 
             def limit(self, *args):

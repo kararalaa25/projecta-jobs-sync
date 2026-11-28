@@ -35,4 +35,5 @@ jobs:
           TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
           TELEGRAM_PHONE_NUMBER: ${{ secrets.TELEGRAM_PHONE_NUMBER }}
           TELEGRAM_TRANSPORT: ${{ secrets.TELEGRAM_TRANSPORT || 'https' }}
+          TELEGRAM_GEMINI_MODEL: ${{ vars.TELEGRAM_GEMINI_MODEL || '' }}
         run: python -m telegram_sync

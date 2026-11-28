@@ -16,7 +16,7 @@ def locations(text):
     for governorate in GOVERNORATES:
         positions=[]
         for alias in governorate['aliases']:
-            match=re.search(r'(?<!\w)(?:و?ب|و?في|و)?'+re.escape(normalize(alias))+r'(?!\w)',value)
+            match=re.search(r'(?<!\w)(?:و?ب|و?في|و)?(?:ال)?'+re.escape(normalize(alias))+r'(?!\w)',value)
             if match:
                 prefix=value[max(0,match.start()-25):match.start()]
                 explicit=bool(re.search(r'(?:الموقع|العنوان|المحافظه|مكان العمل|العمل في)\s*[:/\-]?\s*$',prefix))
