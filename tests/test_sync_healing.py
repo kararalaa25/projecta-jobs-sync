@@ -190,6 +190,72 @@ class ReconciliationTest(unittest.TestCase):
         self.assertEqual(a1['attempts'], 0)
 
 
+class AgencyDistributorFilterTest(unittest.TestCase):
+    def test_agency_distributor_post_is_not_ingested(self):
+        # Commercial channel-partner recruitment is not employment.
+        self.assertFalse(scraper.is_agency_or_distributor(TEXT))
+        self.assertTrue(scraper.ingestion_allowed(TEXT))
+        for agency in (
+            'مطلوب وكلاء في بغداد وجميع المحافظات العراقية',
+            'وكالات تجارية للتوزيع في العراق',
+            'موزع مستحضرات تجميل للتواصل',
+            'فرنشايز مطاعم للبيع',
+        ):
+            self.assertTrue(scraper.is_agency_or_distributor(agency), agency)
+            self.assertFalse(scraper.ingestion_allowed(agency), agency)
+
+    def test_agency_distributor_post_is_filtered_not_retried(self):
+        agency = {'message_key': 'a:4', 'channel': 'chan', 'chat_id': -100, 'message_id': 4,
+                  'raw_text': 'مطلوب وكلاء في بغداد وجميع المحافظات العراقية للتواصل 07901234567',
+                  'posted_at': now_iso(), 'source_hash': scraper.text_hash('س'),
+                  'attempts': 0, 'state': 'pending'}
+        commits = []
+
+        def commit(db, rec, records, retry=False, error=None, **kwargs):
+            commits.append((records, retry, error))
+            return 'complete'
+
+        with patch.object(pipeline, 'commit_jobs', new=commit):
+            result = asyncio.run(pipeline.process_receipt(
+                None, HealingDB([agency]), agency, 'native'))
+        self.assertTrue(result['filtered'])
+        self.assertFalse(result['retry'])
+        self.assertFalse(result['needs_review'])
+        self.assertEqual(commits[0][2], 'filtered:non_job')
+
+
+class OfferDedupTest(unittest.TestCase):
+    def _job(self, role, city, salary=None, source_text='مطلوب صيدلي في بغداد'):
+        return scraper.ExtractedJob(
+            is_job_offer=True, title='صيدلي', role_category=role, city=city,
+            salary_text=salary, employment_type=None, contact_phone=None,
+            contact_telegram=None, contact_whatsapp=None, disposition='job_offer',
+            source_text=source_text)
+
+    def test_duplicate_role_city_salary_offers_deduped(self):
+        # Two pharmacist jobs in Baghdad with the same salary must collapse to
+        # a single offer card, not two side-by-side duplicates.
+        parsed = scraper.ParsedPost(jobs=[self._job('Pharmacists', 'Baghdad', '500 دينار'),
+                                          self._job('Pharmacists', 'Baghdad', '500 دينار',
+                                                    source_text='مطلوب صيدلي في فرع آخر')],
+                                    classification='job_offer')
+        message = SimpleNamespace(id=1, raw_text='مطلوب صيدلي في بغداد',
+                                  date=datetime.now(timezone.utc))
+        records = pipeline.job_records(parsed, message, -100, 'chan-a', 'native')
+        self.assertEqual(len(records), 1, records)
+
+    def test_distinct_city_offers_preserved(self):
+        # Same role but different cities are genuinely distinct offers.
+        parsed = scraper.ParsedPost(jobs=[self._job('Pharmacists', 'Baghdad', source_text='مطلوب صيدلي في بغداد'),
+                                          self._job('Pharmacists', 'Basra', source_text='مطلوب صيدلي في البصرة')],
+                                    classification='job_offer')
+        message = SimpleNamespace(id=1, raw_text='مطلوب صيدلي في بغداد والبصرة',
+                                  date=datetime.now(timezone.utc))
+        records = pipeline.job_records(parsed, message, -100, 'chan-a', 'native')
+        self.assertEqual(len(records), 2, records)
+        self.assertEqual({r['location_city'] for r in records}, {'Baghdad', 'Basra'})
+
+
 class GeminiFallbackTest(unittest.TestCase):
     def test_process_receipt_falls_back_without_typeerror(self):
         receipt = {'message_key': 'a:1', 'channel': 'chan', 'chat_id': -100, 'message_id': 1,

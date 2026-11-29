@@ -203,6 +203,7 @@ def _fallback_item(text):
 def job_records(parsed, message, chat_id, channel, storage, fallback=False):
     """Scope contacts, classification and locations to one offer + common context."""
     records, seen = [], set()
+    offer_keys = set()  # dedup identical role+city+salary offers within one message
     channel = str(channel).strip().lstrip('@').lower()
     common = '\n'.join(parsed.shared_context)
     common_contacts = scraper.extract_contacts(common)
@@ -250,6 +251,11 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
             schedule = scraper.employment_type(part) or scraper.employment_type(common) or job.employment_type
             native_schedule = scraper.native_employment(schedule)
             salary = job.salary_text if job.salary_text and job.salary_text in scope else scraper.salary_text(part) or scraper.salary_text(common)
+            # Skip near-duplicate offers: same role, city and salary within one
+            # message so a single post does not emit identical offer cards.
+            if role and (role, city, salary) in offer_keys:
+                continue
+            offer_keys.add((role, city, salary))
             meta = {'phone':part_contacts['contact_phone'],'whatsapp':part_contacts['contact_whatsapp'],'telegram':part_contacts['contact_telegram'],
                     'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
                     'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),

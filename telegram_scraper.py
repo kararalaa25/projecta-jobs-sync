@@ -513,6 +513,10 @@ def ingestion_allowed(text: str) -> bool:
     value = text or ""
     if len(value.strip()) < INTAKE_MIN_CHARS:
         return False
+    # Commercial agency/distributor/reseller recruitment is not employment;
+    # never send it to the extraction provider.
+    if is_agency_or_distributor(value):
+        return False
     normalized = closure_normalize(value)
     return (any(word in normalized for word in INTAKE_ARABIC_KEYWORDS)
             or bool(INTAKE_ENGLISH_RE.search(normalized)))
@@ -539,12 +543,32 @@ def hiring_marker_present(text: str) -> bool:
     return _contains_any(closure_normalize(text), HIRING_MARKERS)
 
 
+def is_agency_or_distributor(text: str) -> bool:
+    """True for commercial agency/distributor/reseller recruitment, not employment.
+
+    Posts soliciting business agents/distributors/franchisees (e.g. "مطلوب وكلاء
+    في بغداد وجميع المحافظات العراقية" for skincare products) are commercial
+    channel-partner solicitation, never a medical vacancy. They must be filtered
+    as non-jobs instead of being sent to the extraction provider.
+    """
+    if not text:
+        return False
+    return bool(AGENCY_DISTRIBUTOR_RE.search(text))
+
+
 SHARED_ALL_MARKER = re.compile(r"لجميع|لكل|جميع|لكافه|كافه|\ball\b", re.I)
 SHARED_APPLY_MARKER = re.compile(r"تقديم|تواصل|apply|contact|فرص عمل|وظائف", re.I)
 SECTION_START = re.compile(r"^\s*(?:[0-9٠-٩۰-۹]{1,3}\s*[.)\-–:ـ]|[①-⑳]|🔹|🔸|▪|•)")
 # Digest separator used by multi-job compilation posts (e.g. "❍✦ —— DNAIRAQ™").
 # Posts are split on it so each sub-listing is extracted independently.
 DNAIRAQ_SEPARATOR = re.compile(r"❍✦\s*[—–-]{1,3}\s*DNAIRAQ\S*", re.I)
+# Commercial agency / distributor / reseller recruitment (e.g. "مطلوب وكلاء في
+# بغداد وجميع المحافظات العراقية") is not an employment job offer. These terms
+# signal business channel-partner solicitation, never a medical vacancy.
+AGENCY_DISTRIBUTOR_RE = re.compile(
+    r"\b(?:وكلاء|وكيل|وكالة|وكالات|موزع|موزعين|موزعة|توزيع|فرنشايز|فرانشايز)\b",
+    re.I,
+)
 
 
 def split_digest_items(text: str) -> list[str]:
