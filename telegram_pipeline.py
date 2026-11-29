@@ -20,7 +20,7 @@ LOG = logging.getLogger('telegram_pipeline')
 PARSER_VERSION = 4
 BATCH_SIZE = 15
 BATCH_MAX_AGE = timedelta(hours=2)
-MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '5'))
+MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '8'))
 FUTURE_DUE = '9999-12-31T23:59:59+00:00'
 RETRY_SLOT_CAP = 5
 
