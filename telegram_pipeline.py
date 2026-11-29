@@ -367,7 +367,8 @@ def deletion_decision(db, receipt, text, records):
 
 
 async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
-                          parsed=None, prefiltered=False, batch_failure=None, duplicate=None):
+                          parsed=None, prefiltered=False, batch_failure=None, duplicate=None,
+                          groq_api_key: str | None = None, groq_model: str | None = None):
     if receipt.get('state') == 'complete':
         return {'outcome':'unchanged','jobs':0,'retry':False,'filtered':False}
     if duplicate:
@@ -412,7 +413,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
                     parsed = fallback_post(text)
                     fallback = True  # Explicit regex mode still leaves AI enrichment pending.
                 else:
-                    parsed = await scraper.parse_jobs(gemini,text)
+                    parsed = await scraper.parse_jobs(gemini, text, groq_api_key=groq_api_key, groq_model=groq_model)
             set_stage('records')
             # Missing role, city or salary is a review flag, never a failed post.
             records = job_records(parsed,message,receipt['chat_id'],receipt['channel'],storage,fallback)
@@ -481,7 +482,8 @@ def review_held(receipt):
     return str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX)
 
 
-async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60):
+async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60,
+                      groq_api_key: str | None = None, groq_model: str | None = None):
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
     # One global queue across all channels: never group or cap by channel.
@@ -577,20 +579,24 @@ async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60):
     tasks=[]
     for index, receipt in enumerate(active):
         if filtered[index]:
-            tasks.append(asyncio.create_task(process(receipt, is_filtered=True)))
+            tasks.append(asyncio.create_task(process(receipt, is_filtered=True,
+                groq_api_key=groq_api_key, groq_model=groq_model)))
     for order, index in enumerate(selected):
         failure = batch_errors.get(order) or batch_failure
         if failure is None and order not in parsed_results:
             failure = 'MissingBatchResult'
         tasks.append(asyncio.create_task(process(active[index],
-            parsed=parsed_results.get(order), failure=failure)))
+            parsed=parsed_results.get(order), failure=failure,
+            groq_api_key=groq_api_key, groq_model=groq_model)))
     for index in oversized:
         tasks.append(asyncio.create_task(process(active[index],
-            failure='InputExceedsBatchLimit')))
+            failure='InputExceedsBatchLimit',
+            groq_api_key=groq_api_key, groq_model=groq_model)))
     for receipt in candidates:
         if receipt['message_key'] in duplicates:
             tasks.append(asyncio.create_task(process(receipt,
-                duplicate=duplicates[receipt['message_key']])))
+                duplicate=duplicates[receipt['message_key']],
+                groq_api_key=groq_api_key, groq_model=groq_model)))
     done,pending_tasks=set(),set()
     try:
         if tasks:

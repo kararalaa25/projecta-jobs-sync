@@ -5,6 +5,7 @@ so failed parsing remains durable independently of channel history checkpoints.
 """
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,9 @@ SCHEMA_MISSING_CODES = {'42P01', '42703', 'PGRST202', 'PGRST204', 'PGRST205'}
 
 # Maximum age for a sync lease before it is considered stale and reclaimable.
 LEASE_STALE_SECONDS = 420  # 7 minutes, slightly above the 6-minute claim TTL
+
+# Default Groq model for fallback extraction
+GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
 
 
 def utcnow():
@@ -217,7 +221,9 @@ async def scheduled_sync(db, owner, channels, force=False):
             except TimeoutError:
                 error = 'fetch_timeout'
             try:
-                pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90)
+                pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90,
+                    groq_api_key=os.environ.get("GROQ_API_KEY"),
+                    groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
             except TimeoutError:
                 error = error or 'drain_timeout'
                 pipeline = pipeline or {'processed':0,'jobs':0,'retrying':0,'failed':0,
