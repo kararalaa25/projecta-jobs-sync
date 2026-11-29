@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import traceback
 from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -282,11 +283,12 @@ async def record_failed_receipt(db, receipt, exc):
         error = f'{DIAGNOSTIC_PREFIX}{stage}:{scraper.validation_detail(exc)}'
         attempts, due, value = retry_state(receipt, error)
         now = datetime.now(timezone.utc).isoformat()
+        error_message = f'{type(exc).__name__}: {exc}'[:1000]
 
         def write():
             db.table('telegram_ingestion_messages').update({
-                'error_type': value, 'attempts': attempts,
-                'next_attempt_at': due, 'updated_at': now,
+                'error_type': value, 'error_message': error_message,
+                'attempts': attempts, 'next_attempt_at': due, 'updated_at': now,
             }).eq('message_key', receipt['message_key']).neq('state', 'complete').or_(
                 'error_type.is.null,error_type.not.like.review:%').execute()
 
@@ -426,6 +428,8 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             raise
         except Exception as exc:
             use_fallback(f"{type(exc).__name__}: {exc}")
+            LOG.warning('process_receipt failed for message_key=%s: %s: %s', receipt.get('message_key'), type(exc).__name__, exc)
+            LOG.debug('Traceback:\n%s', traceback.format_exc())
             await record_failed_receipt(db, receipt, exc)
 
     if prior_ids and records and len(records) < len(prior_ids):
