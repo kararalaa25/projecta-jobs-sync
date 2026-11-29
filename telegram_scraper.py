@@ -34,6 +34,10 @@ LOG = logging.getLogger("telegram_scraper")
 MODEL = "gemini-2.5-flash"
 FALLBACK_MODELS = (MODEL, "models/" + MODEL, "gemini-1.5-flash", "models/gemini-1.5-flash")
 MODEL_CANDIDATE_LIMIT = 8
+GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
+GROQ_MODEL_FALLBACK = "openai/gpt-oss-20b"
+GROQ_TIMEOUT_SECONDS = 15
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 _MODEL_CACHE = WeakKeyDictionary()
 _WORKING_MODEL = None
 _DEAD_MODELS = set()
@@ -669,9 +673,27 @@ def _validate_parsed_post(result: ParsedPost, text: str) -> ParsedPost:
     return result
 
 
-async def parse_jobs(client, text: str) -> ParsedPost:
-    result = await _parse_schema(client, text, ParsedPost, MULTI_JOB_PROMPT)
-    return _validate_parsed_post(result, text)
+async def parse_jobs(client, text: str, groq_api_key: str | None = None, groq_model: str | None = None) -> ParsedPost:
+    """Parse a Telegram post using Gemini, with Groq as automatic fallback.
+
+    Gemini is tried first. On any Gemini failure (429 rate limit, 5xx server
+    error, network failure, per-item timeout, etc.) and when GROQ_API_KEY is
+    configured, Groq is tried with the same extraction schema and normalization
+    rules. If both fail, the last exception from Gemini is raised so the caller
+    can decide whether to fall back to raw posting.
+    """
+    try:
+        result = await _parse_schema(client, text, ParsedPost, MULTI_JOB_PROMPT)
+        return _validate_parsed_post(result, text)
+    except Exception as gemini_exc:
+        if groq_api_key:
+            try:
+                LOG.warning("Gemini failed, trying Groq fallback (%s)", type(gemini_exc).__name__)
+                return await parse_jobs_with_groq(text, groq_api_key, groq_model)
+            except Exception as groq_exc:
+                LOG.warning("Groq fallback also failed (%s)", type(groq_exc).__name__)
+                raise gemini_exc
+        raise
 
 
 class BatchPost(ParsedPost):
@@ -755,6 +777,41 @@ async def parse_jobs_batch(client, texts: list[str]) -> tuple[dict[int, ParsedPo
         return await _parse_batch_call(client, texts)
     except TimeoutError:
         return await _parse_after_timeout(client, texts)
+
+
+async def parse_jobs_with_groq(text: str, api_key: str, model: str | None = None) -> ParsedPost:
+    """Parse a Telegram post using Groq's OpenAI-compatible Chat Completions API.
+
+    Used as a fallback when Gemini is unavailable or rate-limited. Returns a
+    fully validated ParsedPost using the same schema and normalization rules.
+    """
+    if not api_key:
+        raise ValueError("Groq API key not configured")
+    model = model or GROQ_MODEL_DEFAULT
+    instruction = MULTI_JOB_PROMPT + "\nReturn every field in this JSON schema, using null for unknowns:\n" + json.dumps(ParsedPost.model_json_schema(), ensure_ascii=False)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": text},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+    async with httpx.AsyncClient(timeout=GROQ_TIMEOUT_SECONDS) as client:
+        response = await client.post(GROQ_API_URL, headers=headers, json=payload)
+        if response.status_code >= 400:
+            raise ValueError(f"Groq API error: {response.status_code} {response.text[:200]}")
+        data = response.json()
+        content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        if not content:
+            raise ValueError("Groq returned no content")
+        job = ParsedPost.model_validate_json(content)
+        return _validate_parsed_post(job, text)
 
 
 def text_hash(text: str) -> str:

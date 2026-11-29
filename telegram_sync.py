@@ -5,6 +5,7 @@ so failed parsing remains durable independently of channel history checkpoints.
 """
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,12 @@ BAGHDAD = ZoneInfo('Asia/Baghdad')
 CONTROL_DEFAULTS = {'sync_enabled': True, 'schedule_enabled': False,
                     'active_start_hour': 8, 'active_end_hour': 23}
 SCHEMA_MISSING_CODES = {'42P01', '42703', 'PGRST202', 'PGRST204', 'PGRST205'}
+
+# Maximum age for a sync lease before it is considered stale and reclaimable.
+LEASE_STALE_SECONDS = 420  # 7 minutes, slightly above the 6-minute claim TTL
+
+# Default Groq model for fallback extraction
+GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
 
 
 def utcnow():
@@ -53,11 +60,24 @@ def within_active_window(start, end, hour):
 
 
 def sync_gate_reason(control, now=None, force=False):
-    """Force skips only the schedule; the master switch always wins."""
+    """Force skips only the schedule; the master switch always wins.
+
+    A stale lease (past LEASE_STALE_SECONDS) is treated as not held so a
+    crashed sync cannot permanently block new runs.
+    """
     if control.get('sync_enabled') is False:
         return 'skipped_disabled'
     if force or not control.get('schedule_enabled'):
         return None
+    # Stale lease recovery: if the lease has expired, allow a new claim.
+    lease_until = control.get('lease_until')
+    if lease_until:
+        try:
+            lease_time = datetime.fromisoformat(str(lease_until).replace('Z', '+00:00'))
+            if lease_time <= utcnow() - timedelta(seconds=LEASE_STALE_SECONDS):
+                return None  # lease is stale; proceed and let claim_telegram_sync re-arm
+        except (ValueError, AttributeError):
+            pass  # malformed lease; fall through to schedule check
     hour = baghdad_hour(now)
     return None if within_active_window(control.get('active_start_hour'),
                                         control.get('active_end_hour'), hour) else 'skipped_outside_schedule'
@@ -168,9 +188,12 @@ async def scheduled_sync(db, owner, channels, force=False):
     reason = await asyncio.to_thread(lambda: sync_gate_reason(load_sync_control(db), force=force))
     if reason:
         # No lease claim, fetch, checkpoint write or Gemini call on a skip.
+        # Record the skip reason as last_error so operators can see why syncs
+        # are not running (disabled, outside schedule, or stale lease).
         if owner:
             await asyncio.to_thread(lambda: db.table('telegram_sync_control').update(
-                {'lease_owner': None, 'lease_until': None}).eq('id', 1).eq('lease_owner', owner).execute())
+                {'lease_owner': None, 'lease_until': None, 'last_error': reason,
+                 'last_summary': skipped_summary(reason)}).eq('id', 1).eq('lease_owner', owner).execute())
         return skipped_summary(reason)
     from telegram_pipeline import drain_inbox
     gemini = None
@@ -189,7 +212,7 @@ async def scheduled_sync(db, owner, channels, force=False):
         async def sync(channel):
             async with gate:
                 return await sync_public_channel(db,channel,storage)
-        async with asyncio.timeout(240):
+        async with asyncio.timeout(300):
             # Persist all fetched messages before spending the remaining budget on AI.
             # Channel failures do not prevent other channels or queued retries.
             try:
@@ -197,7 +220,15 @@ async def scheduled_sync(db, owner, channels, force=False):
                     outcomes = await asyncio.gather(*(sync(c) for c in channels))
             except TimeoutError:
                 error = 'fetch_timeout'
-            pipeline = await drain_inbox(gemini,db,storage)
+            try:
+                pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90,
+                    groq_api_key=os.environ.get("GROQ_API_KEY"),
+                    groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
+            except TimeoutError:
+                error = error or 'drain_timeout'
+                pipeline = pipeline or {'processed':0,'jobs':0,'retrying':0,'failed':0,
+                                        'deferred':0,'review_held':0,'filtered':0,
+                                        'batched':0,'batch_error':None}
         error = error or ('channel_failure' if any(o['status']=='failed' for o in outcomes) else None)
         if pipeline.get('failed'):
             error = 'inbox_write_failure'
