@@ -141,23 +141,39 @@ def enqueue_post(db, post, chat_id, channel):
 def fallback_post(text):
     """Conservative splitting of explicit numbered job sections during AI outages.
 
-    Responsibility/qualification bullets are not offers. Unstructured compilations
-    remain raw and pending AI; they are never silently marked fully parsed.
+    Responsibility/qualification bullets are not offers. Multi-job digest posts
+    are split on digest separators (e.g. "❍✦ —— DNAIRAQ™") so each sub-listing is
+    extracted independently: a malformed item is logged and skipped without
+    failing the whole message or dropping its siblings.
     """
+    jobs, shared = [], []
+    for item in scraper.split_digest_items(text):
+        try:
+            item_jobs, item_shared = _fallback_item(item)
+            jobs.extend(item_jobs)
+            shared.extend(item_shared)
+        except Exception:
+            LOG.warning('Digest item skipped; continuing with remaining items')
+    parsed = scraper.ParsedPost(jobs=jobs, shared_context=shared)
+    kept, ambiguous = scraper.validate_shared_context(text, parsed.jobs, parsed.shared_context)
+    parsed.shared_context = kept
+    if ambiguous:
+        scraper.add_review_reason(parsed, 'ambiguous_shared_contact')
+    return parsed
+
+
+def _fallback_item(text):
+    """Extract jobs + shared context from a single digest item (no re-splitting)."""
     starts = [start for start, _ in scraper.explicit_job_sections(text)]
     end = len(text)
     shared = [text[:starts[0]].strip()] if len(starts) > 1 and text[:starts[0]].strip() else []
     if len(starts) > 1:
-        # Only an explicitly shared application footer may supply contacts to all.
-        # An unlabeled phone at the end can belong to the final offer alone.
         for marker in re.finditer(r"(?im)^[^\S\n]*(?:للتقديم|للتواصل|التقديم|التواصل|apply|contact)[^\n]*(?:لجميع|لكل|جميع|لكافة|كافة|\ball\b)[^\n]*", text):
             if marker.start() > starts[-1]:
                 end = marker.start()
                 shared.append(text[end:].strip())
                 break
     if len(starts) > 1 and end == len(text):
-        # A single unlabeled contact footer after the final offer may be shared,
-        # but a contact on the role heading itself stays section-local.
         lines = text[starts[-1]:].splitlines()
         for offset, line in enumerate(lines[1:], start=1):
             stripped = line.strip()
@@ -174,17 +190,11 @@ def fallback_post(text):
     jobs = []
     for section in sections:
         job = scraper.regex_job(section)
-        # Explicit job-list headers may put "مطلوب" only in the common intro.
-        if job is None and len(starts)>1 and scraper.raw_job_allowed(text):
+        if job is None and len(starts) > 1 and scraper.raw_job_allowed(text):
             job = scraper.regex_job('مطلوب للعمل\n' + section)
         if job:
-            jobs.append(scraper.ExtractedJob(**job.model_dump(),source_text=section))
-    parsed = scraper.ParsedPost(jobs=jobs, shared_context=shared)
-    kept, ambiguous = scraper.validate_shared_context(text, parsed.jobs, parsed.shared_context)
-    parsed.shared_context = kept
-    if ambiguous:
-        scraper.add_review_reason(parsed, 'ambiguous_shared_contact')
-    return parsed
+            jobs.append(scraper.ExtractedJob(**job.model_dump(), source_text=section))
+    return jobs, shared
 
 
 def job_records(parsed, message, chat_id, channel, storage, fallback=False):
@@ -264,6 +274,33 @@ def retry_state(receipt, error):
     if attempts >= MAX_ATTEMPTS:
         return attempts, FUTURE_DUE, (EXHAUSTED_PREFIX + error)[:100]
     return attempts, retry_due(attempts), error[:100]
+
+
+async def reconcile_missing_jobs(db):
+    """Re-queue complete receipts whose published job_ids left the public jobs table.
+
+    A receipt whose job_ids are no longer present in job_offers is re-queued once
+    (state=pending) so the next drain republishes it. Runs once per scheduled sync.
+    """
+    rows = await retry_io(lambda: db.table('telegram_ingestion_messages')
+        .select('message_key,job_ids').eq('state', 'complete').execute())
+    requeued = []
+    for row in rows.data or []:
+        ids = row.get('job_ids') or []
+        if not ids:
+            continue
+        present = await retry_io(lambda: db.table('job_offers').select('id')
+            .in_('id', ids).execute())
+        present_ids = {r['id'] for r in (present.data or [])}
+        if any(job_id not in present_ids for job_id in ids):
+            requeued.append(row['message_key'])
+    for key in requeued:
+        await retry_io(lambda: db.table('telegram_ingestion_messages').update({
+            'state': 'pending', 'error_type': None, 'error_message': None,
+            'attempts': 0, 'next_attempt_at': datetime.now(timezone.utc).isoformat(),
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        }).eq('message_key', key).execute())
+    return requeued
 
 
 def set_stage(stage):
@@ -349,6 +386,27 @@ def hold_receipt(db, receipt, reason):
         'state':'retry','error_type':error,'attempts':attempts,
         'next_attempt_at':due,'updated_at':now,
     }).eq('message_key',receipt['message_key']).neq('state','complete').execute().data
+
+
+def cleanup_stuck_retries(db):
+    """Promote exhausted retry rows to a terminal dead-letter state.
+
+    Rows with attempts >= MAX_ATTEMPTS or error_type like 'exhausted:%' have been
+    retried to exhaustion and must never be selected again. A row parked at
+    FUTURE_DUE is not retried by the queue reader, but this makes the terminal
+    state explicit so retry backlogs never require manual intervention.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        return db.table('telegram_ingestion_messages').update({
+            'state': 'dead_letter', 'error_type': 'exhausted:max_attempts',
+            'next_attempt_at': FUTURE_DUE, 'updated_at': now,
+        }).eq('state', 'retry').or_(
+            'attempts.gte.%d,error_type.like.exhausted:%%' % MAX_ATTEMPTS
+        ).execute()
+    except Exception as exc:
+        LOG.warning('Retry cleanup unavailable (%s)', type(exc).__name__)
+        return None
 
 
 def deletion_decision(db, receipt, text, records):
@@ -553,13 +611,15 @@ async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60,
             batch_failure = type(exc).__name__
 
     gate=asyncio.Semaphore(3)
-    async def process(receipt, *, parsed=None, is_filtered=False, failure=None, duplicate=None):
+    async def process(receipt, *, parsed=None, is_filtered=False, failure=None, duplicate=None,
+                      groq_api_key: str | None = None, groq_model: str | None = None):
         async with gate:
             token = _STAGE.set('unknown')
             try:
                 return await asyncio.wait_for(
                     process_receipt(gemini,db,receipt,storage,parsed=parsed,
-                        prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate),
+                        prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate,
+                        groq_api_key=groq_api_key, groq_model=groq_model),
                     timeout=ITEM_TIMEOUT_SECONDS)
             except asyncio.CancelledError:
                 raise

@@ -195,7 +195,7 @@ async def scheduled_sync(db, owner, channels, force=False):
                 {'lease_owner': None, 'lease_until': None, 'last_error': reason,
                  'last_summary': skipped_summary(reason)}).eq('id', 1).eq('lease_owner', owner).execute())
         return skipped_summary(reason)
-    from telegram_pipeline import drain_inbox
+    from telegram_pipeline import drain_inbox, reconcile_missing_jobs, cleanup_stuck_retries
     gemini = None
     outcomes, pipeline = [], {}
     error = None
@@ -220,6 +220,18 @@ async def scheduled_sync(db, owner, channels, force=False):
                     outcomes = await asyncio.gather(*(sync(c) for c in channels))
             except TimeoutError:
                 error = 'fetch_timeout'
+            try:
+                # Park exhausted retry rows in a terminal state so retry backlogs
+                # never require manual intervention.
+                cleanup_stuck_retries(db)
+            except Exception as exc:
+                LOG.warning('Retry cleanup unavailable (%s)', type(exc).__name__)
+            # Reconcile complete receipts whose published jobs left the public
+            # table and re-queue them once so they republish on this drain.
+            try:
+                await reconcile_missing_jobs(db)
+            except Exception as exc:
+                LOG.warning('Reconciliation unavailable (%s)', type(exc).__name__)
             try:
                 pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90,
                     groq_api_key=os.environ.get("GROQ_API_KEY"),

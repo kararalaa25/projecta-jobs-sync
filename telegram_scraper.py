@@ -542,6 +542,21 @@ def hiring_marker_present(text: str) -> bool:
 SHARED_ALL_MARKER = re.compile(r"لجميع|لكل|جميع|لكافه|كافه|\ball\b", re.I)
 SHARED_APPLY_MARKER = re.compile(r"تقديم|تواصل|apply|contact|فرص عمل|وظائف", re.I)
 SECTION_START = re.compile(r"^\s*(?:[0-9٠-٩۰-۹]{1,3}\s*[.)\-–:ـ]|[①-⑳]|🔹|🔸|▪|•)")
+# Digest separator used by multi-job compilation posts (e.g. "❍✦ —— DNAIRAQ™").
+# Posts are split on it so each sub-listing is extracted independently.
+DNAIRAQ_SEPARATOR = re.compile(r"❍✦\s*[—–-]{1,3}\s*DNAIRAQ\S*", re.I)
+
+
+def split_digest_items(text: str) -> list[str]:
+    """Split a multi-job digest post into independently-processable items.
+
+    A single malformed sub-listing must not prevent its siblings from being
+    extracted. Returns the whole post as a single item when no separator is
+    present.
+    """
+    parts = DNAIRAQ_SEPARATOR.split(text)
+    items = [part.strip() for part in parts if part and part.strip()]
+    return items if len(items) > 1 else [text]
 
 
 def validate_shared_context(text: str, jobs: list[ExtractedJob], contexts: list[str]) -> tuple[list[str], bool]:

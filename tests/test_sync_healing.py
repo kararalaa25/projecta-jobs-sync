@@ -1,0 +1,216 @@
+import asyncio
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import telegram_pipeline as pipeline
+import telegram_scraper as scraper
+
+TEXT = 'مطلوب صيدلي في بغداد للتقديم اتصل 07901234567'
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class HealingQuery:
+    """Minimal query stub supporting select filters and update, tracking calls."""
+
+    def __init__(self, rows):
+        # Share row dict references so update() persists back to db.rows.
+        self.rows = list(rows)
+        self.pending_update = None
+
+    def select(self, *args):
+        return self
+
+    def in_(self, column, values):
+        self.rows = [r for r in self.rows if r.get(column) in values]
+        return self
+
+    def eq(self, column, value):
+        self.rows = [r for r in self.rows if r.get(column) == value]
+        return self
+
+    def lte(self, column, value):
+        return self
+
+    def lt(self, column, value):
+        return self
+
+    def neq(self, *args):
+        return self
+
+    def or_(self, expression):
+        # Supabase or_ syntax: "col1.op.val,col2.op.val" -> OR (union) of terms.
+        terms = [t.strip() for t in expression.split(',') if t.strip()]
+        matched = []
+        for row in self.rows:
+            keep = False
+            for term in terms:
+                for op in ('.gte.', '.lt.', '.like.', '.eq.', '.neq.'):
+                    if op in term:
+                        column, _, value = term.partition(op)
+                        op = op.strip('.')
+                        cell = row.get(column)
+                        match = False
+                        if op == 'gte':
+                            match = isinstance(cell, (int, float)) and cell >= float(value)
+                        elif op == 'lt':
+                            match = isinstance(cell, (int, float)) and cell < float(value)
+                        elif op == 'like':
+                            match = isinstance(cell, str) and cell.startswith(value.rstrip('%'))
+                        elif op == 'eq':
+                            match = cell == value
+                        elif op == 'neq':
+                            match = cell != value
+                        if match:
+                            keep = True
+                        break
+                if keep:
+                    break
+            if keep:
+                matched.append(row)
+        self.rows = matched
+        return self
+
+    def order(self, *args, **kwargs):
+        return self
+
+    def limit(self, *args):
+        return self
+
+    def update(self, values):
+        self.pending_update = values
+        return self
+
+    def execute(self):
+        if self.pending_update is not None:
+            for row in self.rows:
+                row.update(self.pending_update)
+            self.pending_update = None
+        return SimpleNamespace(data=self.rows)
+
+
+class HealingDB:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def table(self, name):
+        return HealingQuery(list(self.rows))
+
+
+class DigestIsolationTest(unittest.TestCase):
+    def test_split_digest_items_splits_on_dnairaq(self):
+        text = '1) مطلوب صيدلي في بغداد ❍✦ —— DNAIRAQ™ 2) مطلوب طبيب في البصرة ❍✦ —— DNAIRAQ™ 3) مطلوب ممرض في الموصل'
+        items = scraper.split_digest_items(text)
+        self.assertEqual(len(items), 3)
+        self.assertIn('مطلوب صيدلي في بغداد', items[0])
+        self.assertIn('مطلوب طبيب في البصرة', items[1])
+        self.assertIn('مطلوب ممرض في الموصل', items[2])
+
+    def test_split_digest_items_whole_post_when_no_separator(self):
+        text = 'مطلوب صيدلي في بغداد للتقديم اتصل 07901234567'
+        self.assertEqual(scraper.split_digest_items(text), [text])
+
+    def test_fallback_post_skips_malformed_item_keeps_siblings(self):
+        # First and third items are real offers; middle item is garbage with no
+        # hiring signal and must be skipped without failing the whole message.
+        bundle = (
+            '1) مطلوب صيدلي في بغداد للتقديم اتصل 07901234567\n'
+            '❍✦ —— DNAIRAQ™\n'
+            'garbage with no hiring or contact at all\n'
+            '❍✦ —— DNAIRAQ™\n'
+            '2) مطلوب طبيب أسنان في البصرة للتقديم اتصل 07907654321'
+        )
+        parsed = pipeline.fallback_post(bundle)
+        titles = [j.title for j in parsed.jobs if j.is_job_offer]
+        self.assertGreaterEqual(len(titles), 2, titles)
+
+
+class TerminalRetryTest(unittest.TestCase):
+    def test_cleanup_promotes_attempts_ge_8_to_dead_letter(self):
+        rows = [
+            {'message_key': 'a:1', 'state': 'retry', 'attempts': 8, 'error_type': None},
+            {'message_key': 'a:2', 'state': 'retry', 'attempts': 85, 'error_type': None},
+            {'message_key': 'a:3', 'state': 'retry', 'attempts': 1, 'error_type': None},
+            {'message_key': 'a:4', 'state': 'retry', 'attempts': 0, 'error_type': 'exhausted:ValueError'},
+            {'message_key': 'a:5', 'state': 'complete', 'attempts': 9, 'error_type': None},
+        ]
+        db = HealingDB(rows)
+        pipeline.cleanup_stuck_retries(db)
+        states = {r['message_key']: r for r in db.rows}
+        self.assertEqual(states['a:1']['state'], 'dead_letter')
+        self.assertEqual(states['a:1']['error_type'], 'exhausted:max_attempts')
+        self.assertEqual(states['a:2']['state'], 'dead_letter')  # legacy attempts up to 85
+        self.assertEqual(states['a:3']['state'], 'retry')  # below cap untouched
+        self.assertEqual(states['a:4']['state'], 'dead_letter')  # error_type like exhausted:%
+        self.assertEqual(states['a:5']['state'], 'complete')  # complete rows untouched
+
+
+class NonJobFilteringTest(unittest.TestCase):
+    def test_non_job_ad_is_not_ingested(self):
+        self.assertFalse(scraper.ingestion_allowed('للبيع شقة في البصرة بمبلغ 50000 دولار'))
+        self.assertFalse(scraper.ingestion_allowed('دورة تدريبية مجانية في تطوير الويب'))
+        self.assertFalse(scraper.ingestion_allowed('مرحبا بكل المتابعين كيف حالكم'))
+
+    def test_job_ad_is_ingested(self):
+        self.assertTrue(scraper.ingestion_allowed(TEXT))
+
+
+class ReconciliationTest(unittest.TestCase):
+    def test_reconcile_requeues_receipt_with_missing_job(self):
+        rows = [
+            {'message_key': 'a:1', 'state': 'complete', 'job_ids': ['job-missing'], 'attempts': 3},
+            {'message_key': 'a:2', 'state': 'complete', 'job_ids': ['job-present'], 'attempts': 1},
+            {'message_key': 'a:3', 'state': 'retry', 'job_ids': ['job-missing'], 'attempts': 1},
+        ]
+        db = HealingDB(rows)
+
+        def select_stub(*args, **kwargs):
+            q = HealingQuery([])
+            if args and args[0] == 'job_offers':
+                q.rows = [{'id': 'job-present'}]
+            return q
+
+        original_table = db.table
+        def table_stub(name):
+            if name == 'job_offers':
+                return HealingQuery([{'id': 'job-present'}])
+            return original_table(name)
+        db.table = table_stub
+
+        requeued = asyncio.run(pipeline.reconcile_missing_jobs(db))
+        self.assertIn('a:1', requeued)
+        self.assertNotIn('a:2', requeued)
+        self.assertNotIn('a:3', requeued)  # not complete, not reconciled
+        a1 = [r for r in db.rows if r['message_key'] == 'a:1'][0]
+        self.assertEqual(a1['state'], 'pending')
+        self.assertEqual(a1['attempts'], 0)
+
+
+class GeminiFallbackTest(unittest.TestCase):
+    def test_process_receipt_falls_back_without_typeerror(self):
+        receipt = {'message_key': 'a:1', 'channel': 'chan', 'chat_id': -100, 'message_id': 1,
+                   'raw_text': TEXT, 'posted_at': now_iso(), 'source_hash': scraper.text_hash(TEXT),
+                   'attempts': 0, 'state': 'pending'}
+        commits = []
+
+        def commit(db, rec, records, retry=False, error=None, **kwargs):
+            commits.append((records, retry, error))
+            return 'complete'
+
+        # Simulate Gemini ClientError 404 / 504; Groq fallback must run cleanly
+        # with no TypeError and commit as complete (fallback publishes).
+        with patch.object(pipeline, 'commit_jobs', new=commit):
+            result = asyncio.run(pipeline.process_receipt(
+                None, HealingDB([receipt]), receipt, 'native',
+                batch_failure='ClientError[404]', groq_api_key='k', groq_model='openai/gpt-oss-120b'))
+        self.assertTrue(result['retry'])
+        self.assertGreater(len(commits[0][0]), 0)
+        self.assertFalse(commits[0][1])  # not retried further
+
+
+if __name__ == '__main__':
+    unittest.main()
