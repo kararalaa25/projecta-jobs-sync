@@ -212,5 +212,51 @@ class GeminiFallbackTest(unittest.TestCase):
         self.assertFalse(commits[0][1])  # not retried further
 
 
+class NonJobFilteredTest(unittest.TestCase):
+    def test_non_job_post_is_filtered_not_retried(self):
+        # No hiring/intake keywords: ingestion_allowed is False.
+        non_job = {'message_key': 'a:2', 'channel': 'chan', 'chat_id': -100, 'message_id': 2,
+                   'raw_text': 'مرحبا بكل المتابعين كيف حالكم عندكم عروض؟',
+                   'posted_at': now_iso(), 'source_hash': scraper.text_hash('س'),
+                   'attempts': 0, 'state': 'pending'}
+        commits = []
+
+        def commit(db, rec, records, retry=False, error=None, **kwargs):
+            commits.append((records, retry, error))
+            return 'complete'
+
+        with patch.object(pipeline, 'commit_jobs', new=commit):
+            result = asyncio.run(pipeline.process_receipt(
+                None, HealingDB([non_job]), non_job, 'native'))
+        self.assertTrue(result['filtered'])
+        self.assertFalse(result['retry'])
+        self.assertFalse(result['needs_review'])
+        self.assertEqual(commits[0][2], 'filtered:non_job')
+
+
+class ReviewNonRetryingTest(unittest.TestCase):
+    def test_review_held_item_does_not_retry(self):
+        # LLM returns no jobs but flags needs_review; text is ingestion-allowed.
+        receipt = {'message_key': 'a:3', 'channel': 'chan', 'chat_id': -100, 'message_id': 3,
+                   'raw_text': TEXT, 'posted_at': now_iso(), 'source_hash': scraper.text_hash(TEXT),
+                   'attempts': 0, 'state': 'pending'}
+        commits = []
+
+        def commit(db, rec, records, retry=False, error=None, **kwargs):
+            commits.append((records, retry, error))
+            return 'complete'
+
+        parsed = scraper.ParsedPost(jobs=[], needs_review=True,
+                                    review_reasons=['unknown_specialty'])
+        with patch.object(scraper, 'parse_jobs', AsyncMock(return_value=parsed)), \
+             patch.object(pipeline, 'commit_jobs', new=commit):
+            result = asyncio.run(pipeline.process_receipt(
+                None, HealingDB([receipt]), receipt, 'native'))
+        self.assertTrue(result['needs_review'])
+        self.assertFalse(result['retry'])
+        self.assertFalse(result['filtered'])
+        self.assertTrue(str(commits[0][2]).startswith('review:'))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -26,8 +26,11 @@ FUTURE_DUE = '9999-12-31T23:59:59+00:00'
 RETRY_SLOT_CAP = 5
 
 # Per-item timeout so a single slow Gemini extraction cannot block the semaphore
-# or exhaust the drain budget. 20 seconds is generous for a single post extraction.
-ITEM_TIMEOUT_SECONDS = 20
+# or exhaust the drain budget. It must exceed the internal provider chain
+# (_parse_schema 45s for Gemini + 15s Groq fallback ~60s) so a slow Gemini call
+# is allowed to fall through to Groq and then deterministic parsing instead of
+# being cancelled into a TimeoutError retry loop.
+ITEM_TIMEOUT_SECONDS = 70
 DEDUP_WINDOW = timedelta(days=7)
 DEDUP_SCAN_LIMIT = 500
 MAX_SPLIT_OFFERS = 20
@@ -495,12 +498,22 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     set_stage('deletion')
     if prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold':
         return held('nonoffer_reclassification')
-    if not records and needs_review:
-        set_stage('commit')
-        reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
-        result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason))
-        return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
-                'review_reasons':review_reasons,'filtered':prefiltered or not scraper.ingestion_allowed(text)}
+    if not records:
+        # Non-job / agency / distributor solicitations and posts with no
+        # grounded offering are filtered out cleanly: they publish nothing and
+        # are never routed into a retry loop.
+        if not scraper.ingestion_allowed(text):
+            set_stage('commit')
+            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,'filtered:non_job'))
+            return {'outcome':result,'jobs':0,'retry':False,'filtered':True,
+                    'needs_review':False,'review_reasons':[]}
+        if needs_review:
+            # Genuine review-held items go to a dedicated non-retrying state.
+            set_stage('commit')
+            reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
+            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason))
+            return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
+                    'review_reasons':review_reasons,'filtered':False}
 
     needs_pending = bool(needs_review or classification == 'mixed' or fallback)
     set_stage('commit')
