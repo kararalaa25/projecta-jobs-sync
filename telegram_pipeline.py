@@ -425,7 +425,8 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            use_fallback(scraper.validation_detail(exc))
+            use_fallback(f"{type(exc).__name__}: {exc}")
+            await record_failed_receipt(db, receipt, exc)
 
     if prior_ids and records and len(records) < len(prior_ids):
         return held('partial_group_change')
