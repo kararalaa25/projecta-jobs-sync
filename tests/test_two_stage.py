@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import telegram_pipeline as pipeline
 import telegram_scraper as scraper
+import telegram_sync as sync
 
 
 def queued_row(age_minutes, id):
@@ -330,6 +331,111 @@ class BacklogDrainTest(unittest.TestCase):
         parse, result, seen = asyncio.run(run())
         # All 15 pending backlog rows are processed even though parse returned
         # no new jobs (zero-new-post tick).
+        self.assertEqual(len(seen), 15)
+        self.assertEqual(result['processed'], 15)
+        self.assertEqual(result['batched'], 15)
+        self.assertEqual(len(parse.call_args[0][1]), 15)
+
+
+class DrainBacklogTest(unittest.TestCase):
+    """drain_backlog must process pending rows even when the sync lease is busy."""
+
+    def _old_rows(self, count):
+        now = datetime.now(timezone.utc)
+        observed = now - timedelta(minutes=130)
+        rows = []
+        for index in range(count):
+            text = f'مطلوب صيدلي في بغداد للتقديم اتصل 0790{index:07d}'
+            rows.append({
+                'message_key': f'chan-a:{index}',
+                'channel': 'chan-a',
+                'message_id': index,
+                'chat_id': -10000000000 + index,
+                'raw_text': text,
+                'posted_at': observed.isoformat(),
+                'observed_at': observed.isoformat(),
+                'source_hash': f'hash-{index}',
+                'state': 'pending',
+                'attempts': 0,
+                'error_type': None,
+                'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
+                'job_ids': [],
+            })
+        return rows
+
+    class _Query:
+        def __init__(self, rows, table_name):
+            self.rows = list(rows)
+            self.table_name = table_name
+
+        def select(self, *args):
+            return self
+
+        def in_(self, column, values):
+            self.rows = [r for r in self.rows if r.get(column) in values]
+            return self
+
+        def eq(self, column, value):
+            self.rows = [r for r in self.rows if r.get(column) == value]
+            return self
+
+        def lte(self, column, value):
+            self.rows = [r for r in self.rows if str(r.get(column, '')) <= str(value)]
+            return self
+
+        def lt(self, column, value):
+            self.rows = [r for r in self.rows if int(r.get(column) or 0) < int(value)]
+            return self
+
+        def neq(self, *args):
+            return self
+
+        def or_(self, expression):
+            if 'review:%' in expression:
+                self.rows = [r for r in self.rows
+                             if not str(r.get('error_type') or '').startswith('review:')]
+            return self
+
+        def order(self, *args, **kwargs):
+            return self
+
+        def limit(self, count):
+            self.rows = self.rows[:int(count)]
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=list(self.rows))
+
+    class _DB:
+        def __init__(self, rows):
+            self.rows = rows
+            # A control row so load_sync_control finds sync_enabled=True
+            self.control_row = {'id': 1, 'sync_enabled': True,
+                                'schedule_enabled': False,
+                                'active_start_hour': 8, 'active_end_hour': 23}
+
+        def table(self, name):
+            if name == 'telegram_sync_control':
+                return DrainBacklogTest._Query([self.control_row], name)
+            return DrainBacklogTest._Query(self.rows, name)
+
+    def test_drain_backlog_processes_pending_without_lease(self):
+        rows = self._old_rows(15)
+        seen = []
+
+        async def fake_process(gemini, db, receipt, storage, **kwargs):
+            seen.append(receipt['message_key'])
+            return {'outcome': 'complete', 'jobs': 0, 'retry': False, 'filtered': False}
+
+        async def run():
+            with patch.object(pipeline, 'process_receipt', new=fake_process), \
+                 patch.object(scraper, 'parse_jobs_batch',
+                              new=AsyncMock(return_value=({}, {}))) as parse:
+                result = await sync.drain_backlog(self._DB(rows), ['chan-a'], force=True)
+            return parse, result, seen
+
+        parse, result, seen = asyncio.run(run())
+        # All 15 pending backlog rows are processed even though no lease was claimed.
         self.assertEqual(len(seen), 15)
         self.assertEqual(result['processed'], 15)
         self.assertEqual(result['batched'], 15)

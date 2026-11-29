@@ -266,6 +266,48 @@ async def scheduled_sync(db, owner, channels, force=False):
     return summary
 
 
+async def drain_backlog(db, channels, force=False):
+    """Drain the pending inbox without claiming the sync lease.
+
+    Safe to run concurrently with a lease-holding scrape: it only processes
+    existing pending/retry rows, never fetches new channel history. Used when
+    another process holds the lease so the backlog never starves.
+    """
+    reason = await asyncio.to_thread(lambda: sync_gate_reason(load_sync_control(db), force=force))
+    if reason:
+        return skipped_summary(reason)
+    from telegram_pipeline import drain_inbox, BATCH_SIZE
+    gemini = None
+    pipeline = {}
+    error = None
+    try:
+        storage = await asyncio.to_thread(scraper.check_database_schema, db)
+        if not scraper.is_native(storage):
+            raise ValueError('Scheduled ingestion requires marketplace schema')
+        try:
+            gemini = scraper.genai.Client(api_key=scraper.required('GEMINI_API_KEY'),
+                http_options=scraper.types.HttpOptions(timeout=30000))
+        except Exception as exc:
+            LOG.warning('Gemini unavailable; extraction will retry (%s)', type(exc).__name__)
+        try:
+            pipeline = await drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=90,
+                groq_api_key=os.environ.get("GROQ_API_KEY"),
+                groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
+        except TimeoutError:
+            error = 'drain_timeout'
+            pipeline = pipeline or {'processed': 0, 'jobs': 0, 'retrying': 0, 'failed': 0,
+                                    'deferred': 0, 'review_held': 0, 'filtered': 0,
+                                    'batched': 0, 'batch_error': None}
+    finally:
+        if gemini:
+            await gemini.aio.aclose()
+            gemini.close()
+    summary = {'channels': len(channels), 'completed': 0, 'queued': 0, **pipeline,
+               'error': error or ('inbox_write_failure' if pipeline.get('failed') else None)}
+    LOG.info('Telegram backlog drain complete: %s', summary)
+    return summary
+
+
 async def listen(client, gemini, db, channels, storage, parser='hybrid', catchup_interval=60):
     """Register before catch-up; atomic source receipts serialize competing commits."""
     entities = [await client.get_entity(c) for c in channels]
@@ -371,8 +413,11 @@ def main() -> int:
         'lease_owner': owner, 'lease_until': (utcnow() + timedelta(minutes=6)).isoformat(),
     }).eq('id', 1).or_(f'lease_until.is.null,lease_until.lt.{now}').execute().data
     if not claimed:
-        print(skipped_summary('skipped_lease_busy'))
-        return 0
+        # Lease is held by another process: still drain the pending backlog
+        # without scraping new channel history. Only the scrape needs the lease.
+        summary = asyncio.run(drain_backlog(db, channels, force=True))
+        print(summary)
+        return 1 if summary.get('error') else 0
     summary = asyncio.run(scheduled_sync(db, owner, channels))
     print(summary)
     return 1 if summary.get('error') else 0
