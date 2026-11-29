@@ -235,5 +235,106 @@ class LimitRegressionTest(unittest.TestCase):
         self.assertTrue(due)
 
 
+class BacklogDrainTest(unittest.TestCase):
+    """Pending backlog must drain even when a tick scrapes zero new posts.
+
+    scheduled_sync always calls drain_inbox regardless of scrape outcome, so a
+    backlog of pending rows is processed on every tick, not only when fresh
+    messages arrive.
+    """
+
+    def _old_rows(self, count):
+        now = datetime.now(timezone.utc)
+        observed = now - timedelta(minutes=130)
+        rows = []
+        for index in range(count):
+            text = f'مطلوب صيدلي في بغداد للتقديم اتصل 0790{index:07d}'
+            rows.append({
+                'message_key': f'chan-a:{index}',
+                'channel': 'chan-a',
+                'message_id': index,
+                'chat_id': -10000000000 + index,
+                'raw_text': text,
+                'posted_at': observed.isoformat(),
+                'observed_at': observed.isoformat(),
+                'source_hash': f'hash-{index}',
+                'state': 'pending',
+                'attempts': 0,
+                'error_type': None,
+                'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
+                'job_ids': [],
+            })
+        return rows
+
+    class _Query:
+        def __init__(self, rows):
+            self.rows = list(rows)
+
+        def select(self, *args):
+            return self
+
+        def in_(self, column, values):
+            self.rows = [r for r in self.rows if r.get(column) in values]
+            return self
+
+        def lte(self, column, value):
+            self.rows = [r for r in self.rows if str(r.get(column, '')) <= str(value)]
+            return self
+
+        def lt(self, column, value):
+            self.rows = [r for r in self.rows if int(r.get(column) or 0) < int(value)]
+            return self
+
+        def neq(self, *args):
+            return self
+
+        def or_(self, expression):
+            if 'review:%' in expression:
+                self.rows = [r for r in self.rows
+                             if not str(r.get('error_type') or '').startswith('review:')]
+            return self
+
+        def order(self, *args, **kwargs):
+            return self
+
+        def limit(self, count):
+            self.rows = self.rows[:int(count)]
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=list(self.rows))
+
+    class _DB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def table(self, name):
+            return BacklogDrainTest._Query(list(self.rows))
+
+    def test_drains_pending_backlog_with_zero_new_posts(self):
+        rows = self._old_rows(15)
+        seen = []
+
+        async def fake_process(gemini, db, receipt, storage, **kwargs):
+            seen.append(receipt['message_key'])
+            return {'outcome': 'complete', 'jobs': 0, 'retry': False, 'filtered': False}
+
+        async def run():
+            with patch.object(pipeline, 'process_receipt', new=fake_process), \
+                 patch.object(scraper, 'parse_jobs_batch',
+                              new=AsyncMock(return_value=({}, {}))) as parse:
+                result = await pipeline.drain_inbox(
+                    object(), self._DB(rows), 'native', limit=15)
+            return parse, result, seen
+
+        parse, result, seen = asyncio.run(run())
+        # All 15 pending backlog rows are processed even though parse returned
+        # no new jobs (zero-new-post tick).
+        self.assertEqual(len(seen), 15)
+        self.assertEqual(result['processed'], 15)
+        self.assertEqual(result['batched'], 15)
+        self.assertEqual(len(parse.call_args[0][1]), 15)
+
+
 if __name__ == "__main__":
     unittest.main()

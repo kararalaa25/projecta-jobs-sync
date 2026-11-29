@@ -11,5 +11,8 @@
   "9": "is_job_candidate",
   "10": "telegram_cleanup_agency_rows.sql",
   "11": "ParsedPost",
-  "12": "deletion_decision"
+  "12": "deletion_decision",
+  "13": "_Query",
+  "14": "FakeQuery",
+  "15": "find_duplicates"
 }

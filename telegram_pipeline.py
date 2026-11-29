@@ -404,15 +404,30 @@ def cleanup_stuck_retries(db):
     retried to exhaustion and must never be selected again. A row parked at
     FUTURE_DUE is not retried by the queue reader, but this makes the terminal
     state explicit so retry backlogs never require manual intervention.
+
+    Both state='retry' and state='pending' rows are reclaimed: record_failed_receipt
+    leaves state as 'pending' while incrementing attempts, so exhausted pending
+    rows would otherwise be filtered out by drain_inbox forever (lt attempts,
+    lte next_attempt_at) and never reach dead_letter.
     """
     now = datetime.now(timezone.utc).isoformat()
     try:
-        return db.table('telegram_ingestion_messages').update({
+        result = db.table('telegram_ingestion_messages').update({
             'state': 'dead_letter', 'error_type': 'exhausted:max_attempts',
             'next_attempt_at': FUTURE_DUE, 'updated_at': now,
         }).eq('state', 'retry').or_(
             'attempts.gte.%d,error_type.like.exhausted:%%' % MAX_ATTEMPTS
         ).execute()
+        # Reclaim exhausted pending rows too: they carry FUTURE_DUE / attempts >=
+        # MAX_ATTEMPTS and are invisible to the queue reader, so they must be
+        # parked explicitly instead of stalling the backlog forever.
+        pending_result = db.table('telegram_ingestion_messages').update({
+            'state': 'dead_letter', 'error_type': 'exhausted:max_attempts',
+            'next_attempt_at': FUTURE_DUE, 'updated_at': now,
+        }).eq('state', 'pending').or_(
+            'attempts.gte.%d,error_type.like.exhausted:%%' % MAX_ATTEMPTS
+        ).execute()
+        return result
     except Exception as exc:
         LOG.warning('Retry cleanup unavailable (%s)', type(exc).__name__)
         return None

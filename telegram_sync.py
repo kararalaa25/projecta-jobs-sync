@@ -214,12 +214,18 @@ async def scheduled_sync(db, owner, channels, force=False):
                 return await sync_public_channel(db,channel,storage)
         async with asyncio.timeout(300):
             # Persist all fetched messages before spending the remaining budget on AI.
-            # Channel failures do not prevent other channels or queued retries.
+            # Channel failures must never prevent draining the existing pending backlog.
+            scrape_error = None
             try:
                 async with asyncio.timeout(100):
                     outcomes = await asyncio.gather(*(sync(c) for c in channels))
             except TimeoutError:
-                error = 'fetch_timeout'
+                scrape_error = error = 'fetch_timeout'
+            except Exception as exc:
+                scrape_error = error = type(exc).__name__
+                LOG.warning('Channel scrape failed (%s); draining pending backlog anyway', scrape_error)
+            # Always drain the pending inbox even when the scrape found zero new
+            # posts or failed entirely; backlogged pending rows must not starve.
             try:
                 # Park exhausted retry rows in a terminal state so retry backlogs
                 # never require manual intervention.

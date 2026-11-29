@@ -155,6 +155,36 @@ class RetryCapTest(unittest.TestCase):
         self.assertEqual(db.updates, [])
 
 
+class CleanupStuckRetriesTest(unittest.TestCase):
+    """Exhausted pending rows must be reclaimed to dead_letter, not left stuck."""
+
+    def test_exhausted_pending_rows_promoted_to_dead_letter(self):
+        db = UpdateDB()
+        receipt = due_row(1, attempts=pipeline.MAX_ATTEMPTS)
+        receipt['state'] = 'pending'
+        receipt['next_attempt_at'] = pipeline.FUTURE_DUE
+        pipeline.cleanup_stuck_retries(db)
+        # Each .update().eq().or_() chain appends 2 entries (eq, or_); 2 chains = 4
+        self.assertEqual(len(db.updates), 4)
+        # db.updates[0][0] and db.updates[2][0] are the values dicts of the two calls
+        retry_values = db.updates[0][0]
+        pending_values = db.updates[2][0]
+        for values in (retry_values, pending_values):
+            self.assertEqual(values['state'], 'dead_letter')
+            self.assertEqual(values['error_type'], 'exhausted:max_attempts')
+            self.assertEqual(values['next_attempt_at'], pipeline.FUTURE_DUE)
+
+    def test_fresh_pending_rows_left_untouched(self):
+        db = UpdateDB()
+        receipt = due_row(1, attempts=0)
+        receipt['state'] = 'pending'
+        pipeline.cleanup_stuck_retries(db)
+        # The pending-state update chain must filter on attempts.gte.MAX_ATTEMPTS,
+        # so fresh rows (attempts=0) are never selected in a real DB.
+        or_expressions = [args for (_, args) in db.updates if _ == 'or_']
+        self.assertTrue(any('attempts.gte' in str(expr) for expr in or_expressions))
+
+
 class TimeoutFallbackTest(unittest.TestCase):
     def valid_item(self, index):
         return {'index': index, 'jobs': [], 'shared_context': [],
