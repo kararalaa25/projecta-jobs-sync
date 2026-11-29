@@ -23,6 +23,10 @@ BATCH_MAX_AGE = timedelta(hours=2)
 MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '5'))
 FUTURE_DUE = '9999-12-31T23:59:59+00:00'
 RETRY_SLOT_CAP = 5
+
+# Per-item timeout so a single slow Gemini extraction cannot block the semaphore
+# or exhaust the drain budget. 20 seconds is generous for a single post extraction.
+ITEM_TIMEOUT_SECONDS = 20
 DEDUP_WINDOW = timedelta(days=7)
 DEDUP_SCAN_LIMIT = 500
 MAX_SPLIT_OFFERS = 20
@@ -477,7 +481,7 @@ def review_held(receipt):
     return str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX)
 
 
-async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125):
+async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60):
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
     # One global queue across all channels: never group or cap by channel.
@@ -546,10 +550,20 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=125)
         async with gate:
             token = _STAGE.set('unknown')
             try:
-                return await process_receipt(gemini,db,receipt,storage,parsed=parsed,
-                    prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate)
+                return await asyncio.wait_for(
+                    process_receipt(gemini,db,receipt,storage,parsed=parsed,
+                        prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate),
+                    timeout=ITEM_TIMEOUT_SECONDS)
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                stage = _STAGE.get()
+                if stage not in DIAGNOSTIC_STAGES:
+                    stage = 'unknown'
+                LOG.warning('Inbox item timed out after %ss (stage=%s)',ITEM_TIMEOUT_SECONDS,stage)
+                await record_failed_receipt(db,receipt,TimeoutError(
+                    f'item extraction timed out after {ITEM_TIMEOUT_SECONDS}s'))
+                return {'outcome':'failed','jobs':0,'retry':True}
             except Exception as exc:
                 stage = _STAGE.get()
                 if stage not in DIAGNOSTIC_STAGES:

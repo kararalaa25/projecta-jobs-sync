@@ -208,7 +208,7 @@ async def scheduled_sync(db, owner, channels, force=False):
         async def sync(channel):
             async with gate:
                 return await sync_public_channel(db,channel,storage)
-        async with asyncio.timeout(240):
+        async with asyncio.timeout(300):
             # Persist all fetched messages before spending the remaining budget on AI.
             # Channel failures do not prevent other channels or queued retries.
             try:
@@ -216,7 +216,13 @@ async def scheduled_sync(db, owner, channels, force=False):
                     outcomes = await asyncio.gather(*(sync(c) for c in channels))
             except TimeoutError:
                 error = 'fetch_timeout'
-            pipeline = await drain_inbox(gemini,db,storage)
+            try:
+                pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90)
+            except TimeoutError:
+                error = error or 'drain_timeout'
+                pipeline = pipeline or {'processed':0,'jobs':0,'retrying':0,'failed':0,
+                                        'deferred':0,'review_held':0,'filtered':0,
+                                        'batched':0,'batch_error':None}
         error = error or ('channel_failure' if any(o['status']=='failed' for o in outcomes) else None)
         if pipeline.get('failed'):
             error = 'inbox_write_failure'
