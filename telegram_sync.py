@@ -19,6 +19,9 @@ CONTROL_DEFAULTS = {'sync_enabled': True, 'schedule_enabled': False,
                     'active_start_hour': 8, 'active_end_hour': 23}
 SCHEMA_MISSING_CODES = {'42P01', '42703', 'PGRST202', 'PGRST204', 'PGRST205'}
 
+# Maximum age for a sync lease before it is considered stale and reclaimable.
+LEASE_STALE_SECONDS = 420  # 7 minutes, slightly above the 6-minute claim TTL
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -53,11 +56,24 @@ def within_active_window(start, end, hour):
 
 
 def sync_gate_reason(control, now=None, force=False):
-    """Force skips only the schedule; the master switch always wins."""
+    """Force skips only the schedule; the master switch always wins.
+
+    A stale lease (past LEASE_STALE_SECONDS) is treated as not held so a
+    crashed sync cannot permanently block new runs.
+    """
     if control.get('sync_enabled') is False:
         return 'skipped_disabled'
     if force or not control.get('schedule_enabled'):
         return None
+    # Stale lease recovery: if the lease has expired, allow a new claim.
+    lease_until = control.get('lease_until')
+    if lease_until:
+        try:
+            lease_time = datetime.fromisoformat(str(lease_until).replace('Z', '+00:00'))
+            if lease_time <= utcnow() - timedelta(seconds=LEASE_STALE_SECONDS):
+                return None  # lease is stale; proceed and let claim_telegram_sync re-arm
+        except (ValueError, AttributeError):
+            pass  # malformed lease; fall through to schedule check
     hour = baghdad_hour(now)
     return None if within_active_window(control.get('active_start_hour'),
                                         control.get('active_end_hour'), hour) else 'skipped_outside_schedule'
@@ -168,9 +184,12 @@ async def scheduled_sync(db, owner, channels, force=False):
     reason = await asyncio.to_thread(lambda: sync_gate_reason(load_sync_control(db), force=force))
     if reason:
         # No lease claim, fetch, checkpoint write or Gemini call on a skip.
+        # Record the skip reason as last_error so operators can see why syncs
+        # are not running (disabled, outside schedule, or stale lease).
         if owner:
             await asyncio.to_thread(lambda: db.table('telegram_sync_control').update(
-                {'lease_owner': None, 'lease_until': None}).eq('id', 1).eq('lease_owner', owner).execute())
+                {'lease_owner': None, 'lease_until': None, 'last_error': reason,
+                 'last_summary': skipped_summary(reason)}).eq('id', 1).eq('lease_owner', owner).execute())
         return skipped_summary(reason)
     from telegram_pipeline import drain_inbox
     gemini = None
