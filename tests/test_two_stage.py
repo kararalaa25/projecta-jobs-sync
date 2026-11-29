@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -113,6 +114,125 @@ class BatchMappingTest(unittest.TestCase):
         self.assertEqual(parse.await_count, 0)
         self.assertEqual(result['status'], 'below_threshold')
         self.assertEqual(result['queued'], 1)
+
+
+class LimitRegressionTest(unittest.TestCase):
+    """Regression tests for the drain_inbox batch-size / limit wiring.
+
+    The count-based batch trigger (BATCH_SIZE=15) can only fire when a single
+    run fetches at least BATCH_SIZE due rows. A default limit below BATCH_SIZE
+    deadens that trigger, leaving the 2-hour age gate as the only way to start
+    draining the inbox.
+    """
+
+    def _old_row(self, index, channel='chan-a', attempts=0):
+        now = datetime.now(timezone.utc)
+        observed = now - timedelta(minutes=130)  # beyond the 2h batch age gate
+        # Distinct text per row so cross-channel dedup does not collapse them.
+        text = f'مطلوب صيدلي في بغداد للتقديم اتصل 0790{index:07d}'
+        return {
+            'message_key': f'{channel}:{index}',
+            'channel': channel,
+            'message_id': index,
+            'chat_id': -10000000000 + index,
+            'raw_text': text,
+            'posted_at': observed.isoformat(),
+            'observed_at': observed.isoformat(),
+            'source_hash': f'hash-{index}',
+            'state': 'pending',
+            'attempts': attempts,
+            'error_type': None,
+            'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
+            'job_ids': [],
+        }
+
+    class _Query:
+        """Fake Supabase query that actually enforces .limit()."""
+
+        def __init__(self, rows):
+            self.rows = list(rows)
+
+        def select(self, *args):
+            return self
+
+        def in_(self, column, values):
+            self.rows = [r for r in self.rows if r.get(column) in values]
+            return self
+
+        def lte(self, column, value):
+            self.rows = [r for r in self.rows if str(r.get(column, '')) <= str(value)]
+            return self
+
+        def lt(self, column, value):
+            self.rows = [r for r in self.rows if int(r.get(column) or 0) < int(value)]
+            return self
+
+        def neq(self, *args):
+            return self
+
+        def or_(self, expression):
+            if 'review:%' in expression:
+                self.rows = [r for r in self.rows
+                             if not str(r.get('error_type') or '').startswith('review:')]
+            return self
+
+        def order(self, *args, **kwargs):
+            return self
+
+        def limit(self, count):
+            self.rows = self.rows[:int(count)]
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=list(self.rows))
+
+    class _DB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def table(self, name):
+            return LimitRegressionTest._Query(list(self.rows))
+
+    def _run(self, limit):
+        rows = [self._old_row(i) for i in range(20)]
+        seen = []
+
+        async def fake_process(gemini, db, receipt, storage, **kwargs):
+            seen.append(receipt['message_key'])
+            return {'outcome': 'complete', 'jobs': 0, 'retry': False, 'filtered': False}
+
+        async def run():
+            with patch.object(pipeline, 'process_receipt', new=fake_process), \
+                 patch.object(scraper, 'parse_jobs_batch',
+                              new=AsyncMock(return_value=({}, {}))) as parse:
+                result = await pipeline.drain_inbox(
+                    object(), self._DB(rows), 'native', limit=limit)
+            return parse, result, seen
+
+        return asyncio.run(run())
+
+    def test_drain_inbox_fetches_at_most_limit_rows(self):
+        parse, result, seen = self._run(8)
+        # Only 8 of the 20 due pending rows may be fetched in one run.
+        self.assertEqual(len(seen), 8)
+        self.assertEqual(result['batched'], 8)
+        self.assertEqual(len(parse.call_args[0][1]), 8)
+
+    def test_drain_inbox_fetches_full_batch_at_batch_size(self):
+        parse, result, seen = self._run(15)
+        self.assertEqual(len(seen), 15)
+        self.assertEqual(result['batched'], 15)
+        self.assertEqual(len(parse.call_args[0][1]), 15)
+
+    def test_eight_due_rows_do_not_satisfy_count_trigger(self):
+        rows = [queued_row(1, index) for index in range(8)]
+        due, _ = pipeline.batch_due(rows)
+        self.assertFalse(due)
+
+    def test_fifteen_due_rows_satisfy_count_trigger(self):
+        rows = [queued_row(1, index) for index in range(15)]
+        due, _ = pipeline.batch_due(rows)
+        self.assertTrue(due)
 
 
 if __name__ == "__main__":

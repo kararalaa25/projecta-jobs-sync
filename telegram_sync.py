@@ -195,7 +195,7 @@ async def scheduled_sync(db, owner, channels, force=False):
                 {'lease_owner': None, 'lease_until': None, 'last_error': reason,
                  'last_summary': skipped_summary(reason)}).eq('id', 1).eq('lease_owner', owner).execute())
         return skipped_summary(reason)
-    from telegram_pipeline import drain_inbox, reconcile_missing_jobs, cleanup_stuck_retries
+    from telegram_pipeline import drain_inbox, reconcile_missing_jobs, cleanup_stuck_retries, BATCH_SIZE
     gemini = None
     outcomes, pipeline = [], {}
     error = None
@@ -233,7 +233,7 @@ async def scheduled_sync(db, owner, channels, force=False):
             except Exception as exc:
                 LOG.warning('Reconciliation unavailable (%s)', type(exc).__name__)
             try:
-                pipeline = await drain_inbox(gemini,db,storage,budget_seconds=90,
+                pipeline = await drain_inbox(gemini,db,storage,limit=BATCH_SIZE,budget_seconds=90,
                     groq_api_key=os.environ.get("GROQ_API_KEY"),
                     groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
             except TimeoutError:

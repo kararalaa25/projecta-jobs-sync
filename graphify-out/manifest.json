@@ -1,8 +1,8 @@
 {
   ".github/workflows/telegram-sync.yml": {
-    "mtime": 1795829561.9088824,
-    "seen": 1795831105.010112,
-    "ast_hash": "539f80f454fed2d53a9931edd231ac34",
+    "mtime": 1795984300.064477,
+    "seen": 1795984487.14274,
+    "ast_hash": "6dd549d1a03990b88848299f0cb84500",
     "semantic_hash": ""
   },
   "config/iraq.json": {
@@ -30,21 +30,21 @@
     "semantic_hash": ""
   },
   "telegram_pipeline.py": {
-    "mtime": 1795834804.4133956,
-    "seen": 1795834972.136236,
-    "ast_hash": "a3a13049a2b3636435e50d6e83deebb7",
+    "mtime": 1795984291.6786463,
+    "seen": 1795984487.1427588,
+    "ast_hash": "81d3b3e7f2b275975f5bd80c557c54a9",
     "semantic_hash": ""
   },
   "telegram_scraper.py": {
-    "mtime": 1795834646.1582694,
-    "seen": 1795834713.853576,
-    "ast_hash": "ecd0ee62044b26846c1a20b9d3096b54",
+    "mtime": 1795981943.7314909,
+    "seen": 1795984487.142761,
+    "ast_hash": "58b0d6b2b9eb24653232e1bdc83cb615",
     "semantic_hash": ""
   },
   "telegram_sync.py": {
-    "mtime": 1795827629.7919989,
-    "seen": 1795831105.010127,
-    "ast_hash": "17f37c43b7462f9c211d3e82fe722288",
+    "mtime": 1795984297.7178,
+    "seen": 1795984487.142762,
+    "ast_hash": "9e76bb9e405c580600625981c94f68ee",
     "semantic_hash": ""
   },
   "tests/test_prefilter.py": {
@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "tests/test_two_stage.py": {
-    "mtime": 1795830405.6061811,
-    "seen": 1795831105.010132,
-    "ast_hash": "f7bc05bd9a36c9e552e79b5d8310241a",
+    "mtime": 1795984456.365126,
+    "seen": 1795984487.142771,
+    "ast_hash": "f9914fe437f75c7ae1f01aaafcfa678b",
     "semantic_hash": ""
   },
   "tests/test_validation_resilience.py": {
@@ -87,6 +87,18 @@
     "mtime": 1795835335.6222353,
     "seen": 1795835357.908012,
     "ast_hash": "de30d63b9abef9b929a8eacdd926db5c",
+    "semantic_hash": ""
+  },
+  "scripts/telegram_cleanup_agency_rows.sql": {
+    "mtime": 1795982082.6740742,
+    "seen": 1795984487.1427572,
+    "ast_hash": "3ef49ee853983d25139f6e96de209983",
+    "semantic_hash": ""
+  },
+  "tests/test_sync_healing.py": {
+    "mtime": 1795982038.795866,
+    "seen": 1795984487.1427689,
+    "ast_hash": "5383f3d3f22be7804632527210aadbb5",
     "semantic_hash": ""
   }
 }

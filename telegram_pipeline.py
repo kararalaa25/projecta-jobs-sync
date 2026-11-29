@@ -564,7 +564,7 @@ def review_held(receipt):
     return str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX)
 
 
-async def drain_inbox(gemini, db, storage, limit=8, budget_seconds=60,
+async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
                       groq_api_key: str | None = None, groq_model: str | None = None):
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
