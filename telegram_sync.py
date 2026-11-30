@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import prefilter
@@ -241,7 +242,8 @@ async def scheduled_sync(db, owner, channels, force=False):
             try:
                 pipeline = await drain_inbox(gemini,db,storage,limit=BATCH_SIZE,budget_seconds=90,
                     groq_api_key=os.environ.get("GROQ_API_KEY"),
-                    groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
+                    groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT),
+                    owner=owner)
             except TimeoutError:
                 error = error or 'drain_timeout'
                 pipeline = pipeline or {'processed':0,'jobs':0,'retrying':0,'failed':0,
@@ -292,7 +294,8 @@ async def drain_backlog(db, channels, force=False):
         try:
             pipeline = await drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=90,
                 groq_api_key=os.environ.get("GROQ_API_KEY"),
-                groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT))
+                groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT),
+                owner=str(uuid4()))
         except TimeoutError:
             error = 'drain_timeout'
             pipeline = pipeline or {'processed': 0, 'jobs': 0, 'retrying': 0, 'failed': 0,

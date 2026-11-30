@@ -11,7 +11,9 @@ import telegram_sync as sync
 
 def queued_row(age_minutes, id):
     posted = datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
-    return {'message_key': f'key-{id}', 'observed_at': posted.isoformat()}
+    return {'message_key': f'key-{id}', 'observed_at': posted.isoformat(),
+            'state': 'pending', 'attempts': 0,
+            'next_attempt_at': posted.isoformat()}
 
 
 class BatchTriggerTest(unittest.TestCase):
@@ -90,6 +92,9 @@ class BatchMappingTest(unittest.TestCase):
             def or_(self, *args):
                 return self
 
+            def is_(self, *args):
+                return self
+
             def order(self, *args, **kwargs):
                 return self
 
@@ -105,6 +110,29 @@ class BatchMappingTest(unittest.TestCase):
 
             def table(self, name):
                 return Query(self.rows)
+
+            def rpc(self, func, params):
+                if func == 'claim_telegram_inbox':
+                    now = datetime.now(timezone.utc).isoformat()
+                    p_limit = int(params.get('p_limit', 15))
+                    p_retry_limit = int(params.get('p_retry_limit', 5))
+                    eligible = []
+                    for r in self.rows:
+                        if r.get('state') not in ('pending', 'retry'):
+                            continue
+                        if r.get('next_attempt_at', '') > now:
+                            continue
+                        if int(r.get('attempts', 0)) >= 8:
+                            continue
+                        if str(r.get('error_type') or '').startswith('review:'):
+                            continue
+                        eligible.append(r)
+                    eligible.sort(key=lambda r: r.get('observed_at', ''))
+                    pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+                    retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+                    data = pending + retries
+                    return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+                return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
 
         async def run():
             with patch.object(scraper, 'parse_jobs_batch', new=AsyncMock()) as parse:
@@ -177,6 +205,9 @@ class LimitRegressionTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
+        def is_(self, *args):
+            return self
+
         def order(self, *args, **kwargs):
             return self
 
@@ -193,6 +224,29 @@ class LimitRegressionTest(unittest.TestCase):
 
         def table(self, name):
             return LimitRegressionTest._Query(list(self.rows))
+
+        def rpc(self, func, params):
+            if func == 'claim_telegram_inbox':
+                now = datetime.now(timezone.utc).isoformat()
+                p_limit = int(params.get('p_limit', 15))
+                p_retry_limit = int(params.get('p_retry_limit', 5))
+                eligible = []
+                for r in self.rows:
+                    if r.get('state') not in ('pending', 'retry'):
+                        continue
+                    if r.get('next_attempt_at', '') > now:
+                        continue
+                    if int(r.get('attempts', 0)) >= 8:
+                        continue
+                    if str(r.get('error_type') or '').startswith('review:'):
+                        continue
+                    eligible.append(r)
+                eligible.sort(key=lambda r: r.get('observed_at', ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+                data = pending + retries
+                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
 
     def _run(self, limit):
         rows = [self._old_row(i) for i in range(20)]
@@ -295,6 +349,9 @@ class BacklogDrainTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
+        def is_(self, *args):
+            return self
+
         def order(self, *args, **kwargs):
             return self
 
@@ -311,6 +368,29 @@ class BacklogDrainTest(unittest.TestCase):
 
         def table(self, name):
             return BacklogDrainTest._Query(list(self.rows))
+
+        def rpc(self, func, params):
+            if func == 'claim_telegram_inbox':
+                now = datetime.now(timezone.utc).isoformat()
+                p_limit = int(params.get('p_limit', 15))
+                p_retry_limit = int(params.get('p_retry_limit', 5))
+                eligible = []
+                for r in self.rows:
+                    if r.get('state') not in ('pending', 'retry'):
+                        continue
+                    if r.get('next_attempt_at', '') > now:
+                        continue
+                    if int(r.get('attempts', 0)) >= 8:
+                        continue
+                    if str(r.get('error_type') or '').startswith('review:'):
+                        continue
+                    eligible.append(r)
+                eligible.sort(key=lambda r: r.get('observed_at', ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+                data = pending + retries
+                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
 
     def test_drains_pending_backlog_with_zero_new_posts(self):
         rows = self._old_rows(15)
@@ -396,6 +476,9 @@ class DrainBacklogTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
+        def is_(self, *args):
+            return self
+
         def order(self, *args, **kwargs):
             return self
 
@@ -418,6 +501,29 @@ class DrainBacklogTest(unittest.TestCase):
             if name == 'telegram_sync_control':
                 return DrainBacklogTest._Query([self.control_row], name)
             return DrainBacklogTest._Query(self.rows, name)
+
+        def rpc(self, func, params):
+            if func == 'claim_telegram_inbox':
+                now = datetime.now(timezone.utc).isoformat()
+                p_limit = int(params.get('p_limit', 15))
+                p_retry_limit = int(params.get('p_retry_limit', 5))
+                eligible = []
+                for r in self.rows:
+                    if r.get('state') not in ('pending', 'retry'):
+                        continue
+                    if r.get('next_attempt_at', '') > now:
+                        continue
+                    if int(r.get('attempts', 0)) >= 8:
+                        continue
+                    if str(r.get('error_type') or '').startswith('review:'):
+                        continue
+                    eligible.append(r)
+                eligible.sort(key=lambda r: r.get('observed_at', ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+                data = pending + retries
+                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
 
     def test_drain_backlog_processes_pending_without_lease(self):
         rows = self._old_rows(15)

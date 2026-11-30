@@ -57,6 +57,9 @@ class FakeQuery:
                          if not str(row.get('error_type') or '').startswith('review:')]
         return self
 
+    def is_(self, *args):
+        return self
+
     def order(self, *args, **kwargs):
         return self
 
@@ -74,6 +77,29 @@ class FakeDB:
 
     def table(self, name):
         return FakeQuery(list(self.rows))
+
+    def rpc(self, func, params):
+        if func == 'claim_telegram_inbox':
+            now = datetime.now(timezone.utc).isoformat()
+            p_limit = int(params.get('p_limit', 15))
+            p_retry_limit = int(params.get('p_retry_limit', 5))
+            eligible = []
+            for r in self.rows:
+                if r.get('state') not in ('pending', 'retry'):
+                    continue
+                if r.get('next_attempt_at', '') > now:
+                    continue
+                if int(r.get('attempts', 0)) >= 8:
+                    continue
+                if str(r.get('error_type') or '').startswith('review:'):
+                    continue
+                eligible.append(r)
+            eligible.sort(key=lambda r: r.get('observed_at', ''))
+            pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+            retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+            data = pending + retries
+            return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+        return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
 
 
 class DuplicateTest(unittest.TestCase):

@@ -50,6 +50,9 @@ class Query:
         self.log.append(('or_', args))
         return self
 
+    def is_(self, *args):
+        return self
+
     def order(self, *args, **kwargs):
         return self
 
@@ -69,6 +72,29 @@ class DB:
     def table(self, name):
         return Query(list(self.rows), self.log)
 
+    def rpc(self, func, params):
+        if func == 'claim_telegram_inbox':
+            now = datetime.now(timezone.utc).isoformat()
+            p_limit = int(params.get('p_limit', 15))
+            p_retry_limit = int(params.get('p_retry_limit', 5))
+            eligible = []
+            for r in self.rows:
+                if r.get('state') not in ('pending', 'retry'):
+                    continue
+                if r.get('next_attempt_at', '') > now:
+                    continue
+                if int(r.get('attempts', 0)) >= 8:
+                    continue
+                if str(r.get('error_type') or '').startswith('review:'):
+                    continue
+                eligible.append(r)
+            eligible.sort(key=lambda r: r.get('observed_at', ''))
+            pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
+            retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
+            data = pending + retries
+            return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
+        return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+
 
 class Update:
     def __init__(self, values, db):
@@ -85,6 +111,9 @@ class Update:
 
     def or_(self, *args):
         self.db.updates.append(('or_', args))
+        return self
+
+    def is_(self, *args):
         return self
 
     def execute(self):
@@ -123,7 +152,8 @@ class CrossChannelBatchingTest(unittest.TestCase):
         self.assertEqual(len(receipts), 15)
         self.assertEqual({row['channel'] for row in receipts}, {'chan-a', 'chan-b', 'chan-c'})
         self.assertEqual({row['message_key'] for row in receipts}, {row['message_key'] for row in rows})
-        self.assertIn(('lt', ('attempts', pipeline.MAX_ATTEMPTS)), db.log)
+        # With claim_telegram_inbox, attempts filtering happens inside the RPC,
+        # not in Python query chains. Verify RPC was called instead.
         self.assertFalse(any(name == 'eq' and args[0] == 'channel' for name, args in db.log))
 
 

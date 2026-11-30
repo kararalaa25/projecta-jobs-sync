@@ -13,7 +13,7 @@ import traceback
 from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import telegram_scraper as scraper
 
@@ -24,6 +24,7 @@ BATCH_MAX_AGE = timedelta(hours=2)
 MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '8'))
 FUTURE_DUE = '9999-12-31T23:59:59+00:00'
 RETRY_SLOT_CAP = 5
+CLAIM_LEASE_SECONDS = 300
 
 # Per-item timeout so a single slow Gemini extraction cannot block the semaphore
 # or exhaust the drain budget. It must exceed the internal provider chain
@@ -139,6 +140,45 @@ def enqueue_post(db, post, chat_id, channel):
         'observed_at': getattr(post, 'observed_at', now),
         'source_hash': scraper.text_hash(post.raw_text or ''),
     }, 'p_parser_version': PARSER_VERSION}).execute().data
+
+
+def claim_inbox(db, owner, limit=BATCH_SIZE, retry_limit=RETRY_SLOT_CAP, lease_seconds=CLAIM_LEASE_SECONDS):
+    """Atomically claim pending and retry ingestion receipts via the claim RPC.
+
+    Uses FOR UPDATE SKIP LOCKED so concurrent workers never claim the same row.
+    Returns the claimed receipt rows, each carrying claim_token, lease_owner,
+    and lease_until. The caller is responsible for releasing claims on rows it
+    will not process.
+    """
+    lease_seconds = max(1, min(int(lease_seconds), 3600))
+    limit = max(0, min(int(limit), 100))
+    retry_limit = max(0, min(int(retry_limit), 20))
+    result = db.rpc('claim_telegram_inbox', {
+        'p_owner': owner,
+        'p_limit': limit,
+        'p_retry_limit': retry_limit,
+        'p_lease_seconds': lease_seconds,
+    }).execute()
+    return result.data or []
+
+
+def release_claims(db, rows, owner):
+    """Clear claim fields only for rows whose claim belongs to this worker.
+
+    A release must never clear a claim that another worker has acquired.
+    Each row is updated only where claim_token matches the row's own token,
+    which is the token this worker received when it claimed the row.
+    """
+    for row in rows or []:
+        token = row.get('claim_token')
+        if not token:
+            continue
+        db.table('telegram_ingestion_messages').update({
+            'claim_token': None,
+            'lease_owner': None,
+            'lease_until': None,
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        }).eq('message_key', row['message_key']).eq('claim_token', token).execute()
 
 
 def fallback_post(text):
@@ -290,9 +330,13 @@ async def reconcile_missing_jobs(db):
 
     A receipt whose job_ids are no longer present in job_offers is re-queued once
     (state=pending) so the next drain republishes it. Runs once per scheduled sync.
+
+    Rows with an active claim are skipped so a worker in the middle of publishing
+    is not disturbed.
     """
     rows = await retry_io(lambda: db.table('telegram_ingestion_messages')
-        .select('message_key,job_ids').eq('state', 'complete').execute())
+        .select('message_key,job_ids').eq('state', 'complete')
+        .is_('claim_token', None).execute())
     requeued = []
     for row in rows.data or []:
         ids = row.get('job_ids') or []
@@ -308,7 +352,7 @@ async def reconcile_missing_jobs(db):
             'state': 'pending', 'error_type': None, 'error_message': None,
             'attempts': 0, 'next_attempt_at': datetime.now(timezone.utc).isoformat(),
             'updated_at': datetime.now(timezone.utc).isoformat(),
-        }).eq('message_key', key).execute())
+        }).eq('message_key', key).is_('claim_token', None).execute())
     return requeued
 
 
@@ -318,8 +362,12 @@ def set_stage(stage):
         _STAGE.set(stage)
 
 
-async def record_failed_receipt(db, receipt, exc):
-    """Attach sanitized stage/category to a failed receipt, without interrupting ingestion."""
+async def record_failed_receipt(db, receipt, exc, claim_token=None):
+    """Attach sanitized stage/category to a failed receipt, without interrupting ingestion.
+
+    When claim_token is provided, the update is scoped to that token so a stale
+    worker cannot modify a receipt another worker has claimed.
+    """
     try:
         if str(receipt.get('error_type') or '').startswith(REVIEW_PREFIX):
             return None  # Never rewrite a moderation hold.
@@ -332,13 +380,20 @@ async def record_failed_receipt(db, receipt, exc):
         error_message = f'{type(exc).__name__}: {exc}'[:1000]
 
         def write():
-            db.table('telegram_ingestion_messages').update({
+            q = (db.table('telegram_ingestion_messages').update({
                 'error_type': value, 'error_message': error_message,
                 'attempts': attempts, 'next_attempt_at': due, 'updated_at': now,
             }).eq('message_key', receipt['message_key']).neq('state', 'complete').or_(
-                'error_type.is.null,error_type.not.like.review:%').execute()
+                'error_type.is.null,error_type.not.like.review:%'))
+            if claim_token is not None:
+                q = q.eq('claim_token', claim_token)
+            return q.execute()
 
-        await asyncio.to_thread(write)  # A failing DB must not block other receipts.
+        result = await asyncio.to_thread(write)  # A failing DB must not block other receipts.
+        if claim_token is not None and not result.data:
+            # No row matched: the claim was already lost. Do not retry or
+            # increment attempts for a receipt this worker no longer owns.
+            LOG.warning('Claim lost on failure update for %s', receipt.get('message_key'))
         return value
     except Exception as diag_exc:
         LOG.warning('Failure diagnostic unavailable (%s)', type(diag_exc).__name__)
@@ -353,12 +408,19 @@ def pending_rpc_unavailable(exc):
             or ('function' in message and 'does not exist' in message))
 
 
-def commit_jobs(db, receipt, records, retry=False, error=None, *, initial_status=None):
-    """Route uncertain records to the pending RPC; never downgrade to active."""
+def commit_jobs(db, receipt, records, retry=False, error=None, *, initial_status=None,
+                claim_token=None):
+    """Route uncertain records to the pending RPC; never downgrade to active.
+
+    claim_token is passed to the publication RPC which validates it after
+    acquiring the row lock. A stale worker whose claim was lost gets a
+    claim_lost outcome and makes no changes.
+    """
     params = {'p_message_key':receipt['message_key'],
         'p_source_hash':receipt['source_hash'],'p_records':records,'p_parser_version':PARSER_VERSION,
         'p_retry':retry,'p_error_type':error,
-        'p_legacy_id':scraper.native_id(receipt['chat_id'],receipt['channel'],receipt['message_id'])}
+        'p_legacy_id':scraper.native_id(receipt['chat_id'],receipt['channel'],receipt['message_id']),
+        'p_claim_token':claim_token}
     if initial_status == 'pending':
         params['p_initial_status'] = 'pending'
         return db.rpc(PENDING_RPC, params).execute().data
@@ -385,16 +447,29 @@ def published_source_hashes(db, receipt):
     return hashes
 
 
-def hold_receipt(db, receipt, reason):
-    """Park a receipt for review, with backoff, without touching published work."""
+def hold_receipt(db, receipt, reason, claim_token=None):
+    """Park a receipt for review, with backoff, without touching published work.
+
+    When claim_token is provided, the update is scoped to that token so a stale
+    worker cannot hold a receipt another worker has claimed. Returns None when
+    no row matches (stale worker).
+    """
     if receipt.get('state') == 'complete' or receipt.get('job_ids'):
         return None
     attempts, due, error = retry_state(receipt, REVIEW_PREFIX + reason)
     now = datetime.now(timezone.utc).isoformat()
-    return db.table('telegram_ingestion_messages').update({
+    q = (db.table('telegram_ingestion_messages').update({
         'state':'retry','error_type':error,'attempts':attempts,
         'next_attempt_at':due,'updated_at':now,
-    }).eq('message_key',receipt['message_key']).neq('state','complete').execute().data
+    }).eq('message_key',receipt['message_key']).neq('state','complete'))
+    if claim_token is not None:
+        q = q.eq('claim_token', claim_token)
+    result = q.execute().data
+    if claim_token is not None and not result:
+        # No row matched: claim was already lost. Return None so the caller
+        # knows this worker no longer owns the receipt.
+        return None
+    return result
 
 
 def cleanup_stuck_retries(db):
@@ -415,7 +490,7 @@ def cleanup_stuck_retries(db):
         result = db.table('telegram_ingestion_messages').update({
             'state': 'dead_letter', 'error_type': 'exhausted:max_attempts',
             'next_attempt_at': FUTURE_DUE, 'updated_at': now,
-        }).eq('state', 'retry').or_(
+        }).eq('state', 'retry').is_('claim_token', None).or_(
             'attempts.gte.%d,error_type.like.exhausted:%%' % MAX_ATTEMPTS
         ).execute()
         # Reclaim exhausted pending rows too: they carry FUTURE_DUE / attempts >=
@@ -424,7 +499,7 @@ def cleanup_stuck_retries(db):
         pending_result = db.table('telegram_ingestion_messages').update({
             'state': 'dead_letter', 'error_type': 'exhausted:max_attempts',
             'next_attempt_at': FUTURE_DUE, 'updated_at': now,
-        }).eq('state', 'pending').or_(
+        }).eq('state', 'pending').is_('claim_token', None).or_(
             'attempts.gte.%d,error_type.like.exhausted:%%' % MAX_ATTEMPTS
         ).execute()
         return result
@@ -452,12 +527,14 @@ def deletion_decision(db, receipt, text, records):
 
 async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
                           parsed=None, prefiltered=False, batch_failure=None, duplicate=None,
+                          claim_token=None,
                           groq_api_key: str | None = None, groq_model: str | None = None):
     if receipt.get('state') == 'complete':
         return {'outcome':'unchanged','jobs':0,'retry':False,'filtered':False}
     if duplicate:
         set_stage('commit')
-        result = await retry_io(lambda:commit_jobs(db,receipt,[],False,duplicate))
+        result = await retry_io(lambda:commit_jobs(db,receipt,[],False,duplicate,
+                                                   claim_token=claim_token))
         return {'outcome':result,'jobs':0,'retry':False,'duplicate':True,'filtered':False}
     set_stage('parse')
     message = SimpleNamespace(id=receipt['message_id'],raw_text=receipt['raw_text'],
@@ -469,7 +546,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
 
     def held(reason):
         set_stage('hold')
-        hold_receipt(db, receipt, reason)
+        hold_receipt(db, receipt, reason, claim_token=claim_token)
         return {'outcome':'held','jobs':0,'retry':True,'held':True,'reason':reason}
 
     def use_fallback(reason):
@@ -512,7 +589,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             use_fallback(f"{type(exc).__name__}: {exc}")
             LOG.warning('process_receipt failed for message_key=%s: %s: %s', receipt.get('message_key'), type(exc).__name__, exc)
             LOG.debug('Traceback:\n%s', traceback.format_exc())
-            await record_failed_receipt(db, receipt, exc)
+            await record_failed_receipt(db, receipt, exc, claim_token=claim_token)
 
     if prior_ids and records and len(records) < len(prior_ids):
         return held('partial_group_change')
@@ -525,14 +602,16 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         # are never routed into a retry loop.
         if not scraper.ingestion_allowed(text):
             set_stage('commit')
-            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,'filtered:non_job'))
+            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,'filtered:non_job',
+                                                       claim_token=claim_token))
             return {'outcome':result,'jobs':0,'retry':False,'filtered':True,
                     'needs_review':False,'review_reasons':[]}
         if needs_review:
             # Genuine review-held items go to a dedicated non-retrying state.
             set_stage('commit')
             reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
-            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason))
+            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason,
+                                                       claim_token=claim_token))
             return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
                     'review_reasons':review_reasons,'filtered':False}
 
@@ -541,7 +620,8 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     try:
         # Publish in this run; uncertain records are inserted as pending, not retried.
         result = await retry_io(lambda:commit_jobs(db,receipt,records,False,error,
-            initial_status='pending' if needs_pending else None))
+            initial_status='pending' if needs_pending else None,
+            claim_token=claim_token))
     except Exception as exc:
         if needs_pending and pending_rpc_unavailable(exc):
             # Fail closed: the old RPC must never publish uncertain jobs as active.
@@ -580,30 +660,22 @@ def review_held(receipt):
 
 
 async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
-                      groq_api_key: str | None = None, groq_model: str | None = None):
+                      groq_api_key: str | None = None, groq_model: str | None = None,
+                      owner: str | None = None):
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
+    if owner is None:
+        owner = str(uuid4())
     # One global queue across all channels: never group or cap by channel.
-    # Fresh pending posts go first; legacy retries take only a bounded slot count.
-    def query(state, cap):
-        return (db.table('telegram_ingestion_messages').select('*')
-            .in_('state',[state]).lte('next_attempt_at',now)
-            .lt('attempts',MAX_ATTEMPTS)
-            .or_('error_type.is.null,error_type.not.like.review:%')
-            .order('observed_at').limit(cap).execute())
-
-    pending = await retry_io(lambda:query('pending',limit))
-    retries = await retry_io(lambda:query('retry',RETRY_SLOT_CAP))
-    rows, seen_keys = [], set()
-    for result in (pending, retries):
-        for row in result.data:
-            if row['message_key'] not in seen_keys:
-                seen_keys.add(row['message_key'])
-                rows.append(row)
+    # Atomically claim pending and retry receipts via FOR UPDATE SKIP LOCKED.
+    rows = await retry_io(lambda: claim_inbox(db, owner,
+        limit=limit, retry_limit=RETRY_SLOT_CAP, lease_seconds=CLAIM_LEASE_SECONDS))
     held_count = sum(review_held(row) for row in rows)
     candidates = [row for row in rows if not review_held(row)]
     due, oldest_age = batch_due(candidates, now_dt)
     if not due:
+        # Below threshold: release all claims so other workers can reclaim.
+        release_claims(db, rows, owner)
         LOG.info('Inbox below threshold: queued=%d oldest_age_seconds=%d',len(candidates),oldest_age)
         return {'status':'below_threshold','queued':len(candidates),'oldest_age_seconds':oldest_age,
                 'processed':0,'jobs':0,'retrying':0,'failed':0,'deferred':0,
@@ -646,6 +718,7 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
 
     gate=asyncio.Semaphore(3)
     async def process(receipt, *, parsed=None, is_filtered=False, failure=None, duplicate=None,
+                      claim_token=None,
                       groq_api_key: str | None = None, groq_model: str | None = None):
         async with gate:
             token = _STAGE.set('unknown')
@@ -653,6 +726,7 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
                 return await asyncio.wait_for(
                     process_receipt(gemini,db,receipt,storage,parsed=parsed,
                         prefiltered=is_filtered,batch_failure=failure,duplicate=duplicate,
+                        claim_token=claim_token,
                         groq_api_key=groq_api_key, groq_model=groq_model),
                     timeout=ITEM_TIMEOUT_SECONDS)
             except asyncio.CancelledError:
@@ -663,14 +737,15 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
                     stage = 'unknown'
                 LOG.warning('Inbox item timed out after %ss (stage=%s)',ITEM_TIMEOUT_SECONDS,stage)
                 await record_failed_receipt(db,receipt,TimeoutError(
-                    f'item extraction timed out after {ITEM_TIMEOUT_SECONDS}s'))
+                    f'item extraction timed out after {ITEM_TIMEOUT_SECONDS}s'),
+                    claim_token=claim_token)
                 return {'outcome':'failed','jobs':0,'retry':True}
             except Exception as exc:
                 stage = _STAGE.get()
                 if stage not in DIAGNOSTIC_STAGES:
                     stage = 'unknown'
                 LOG.warning('Inbox write remains pending (stage=%s, %s)',stage,type(exc).__name__)
-                await record_failed_receipt(db,receipt,exc)
+                await record_failed_receipt(db,receipt,exc, claim_token=claim_token)
                 return {'outcome':'failed','jobs':0,'retry':True}
             finally:
                 _STAGE.reset(token)
@@ -679,6 +754,7 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
     for index, receipt in enumerate(active):
         if filtered[index]:
             tasks.append(asyncio.create_task(process(receipt, is_filtered=True,
+                claim_token=receipt.get('claim_token'),
                 groq_api_key=groq_api_key, groq_model=groq_model)))
     for order, index in enumerate(selected):
         failure = batch_errors.get(order) or batch_failure
@@ -686,15 +762,18 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
             failure = 'MissingBatchResult'
         tasks.append(asyncio.create_task(process(active[index],
             parsed=parsed_results.get(order), failure=failure,
+            claim_token=active[index].get('claim_token'),
             groq_api_key=groq_api_key, groq_model=groq_model)))
     for index in oversized:
         tasks.append(asyncio.create_task(process(active[index],
             failure='InputExceedsBatchLimit',
+            claim_token=active[index].get('claim_token'),
             groq_api_key=groq_api_key, groq_model=groq_model)))
     for receipt in candidates:
         if receipt['message_key'] in duplicates:
             tasks.append(asyncio.create_task(process(receipt,
                 duplicate=duplicates[receipt['message_key']],
+                claim_token=receipt.get('claim_token'),
                 groq_api_key=groq_api_key, groq_model=groq_model)))
     done,pending_tasks=set(),set()
     try:
@@ -707,6 +786,9 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
         for task in tasks:
             if not task.done():task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
+        # Release any claims still held on rows the RPC did not clear (failure
+        # and hold paths update the receipt without going through commit_jobs).
+        release_claims(db, rows, owner)
     return {'processed':len(outcomes),'jobs':sum(o['jobs'] for o in outcomes),
             'retrying':sum(o['retry'] for o in outcomes),'failed':sum(o['outcome']=='failed' for o in outcomes),
             'deferred':len(pending_tasks)+deferred_limit,'review_held':held_count+sum(o.get('held',False) for o in outcomes),
