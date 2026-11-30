@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import telegram_scraper as scraper
 
 LOG = logging.getLogger('telegram_pipeline')
-PARSER_VERSION = 4
+PARSER_VERSION = 3
 BATCH_SIZE = 15
 BATCH_MAX_AGE = timedelta(hours=2)
 MAX_ATTEMPTS = int(os.getenv('TELEGRAM_MAX_ATTEMPTS', '8'))

@@ -114,45 +114,54 @@ BEGIN
     END IF;
 
     -- 7. Insert or update job_offers for each extracted record.
-    --    Verify column names against your live job_offers schema before running.
+    --    Column names match the live job_offers schema:
+    --    id, title, description, role_category, location_city, salary_range,
+    --    employment_type, source, created_at, contact_info, contact_phone,
+    --    contact_telegram, contact_whatsapp, telegram_message_key,
+    --    split_index, status, renewed_at
     v_job_ids := '{}'::text[];
 
     IF p_records IS NOT NULL AND jsonb_typeof(p_records) = 'array' THEN
         FOREACH v_record SLICE 1 IN ARRAY (p_records::jsonb[])
         LOOP
             INSERT INTO public.job_offers (
-                id, source, contact_info, source_text_hash, source_message_key,
-                source_posted_at, role_category, location_city, salary_range,
-                employment_type, created_at, parser_version, job_index, needs_review
+                id, title, description, role_category, location_city, salary_range,
+                employment_type, source, created_at, contact_info,
+                contact_phone, contact_telegram, contact_whatsapp,
+                telegram_message_key, split_index, status
             )
             VALUES (
                 COALESCE(v_record->>'id', gen_random_uuid())::uuid,
-                'telegram',
-                v_record->>'contact_info',
-                v_record->>'source_text_hash',
-                p_message_key,
-                v_record->>'source_posted_at',
+                v_record->>'title',
+                v_record->>'description',
                 v_record->>'role_category',
                 v_record->>'location_city',
                 v_record->>'salary_range',
                 v_record->>'employment_type',
+                'telegram',
                 v_record->>'created_at',
-                p_parser_version,
+                v_record->>'contact_info',
+                v_record->>'contact_phone',
+                v_record->>'contact_telegram',
+                v_record->>'contact_whatsapp',
+                p_message_key,
                 (v_record->>'job_index')::integer,
-                (v_record->>'needs_review')::boolean
+                COALESCE(v_record->>'status', v_state)
             )
             ON CONFLICT (id) DO UPDATE SET
-                source = EXCLUDED.source,
-                contact_info = EXCLUDED.contact_info,
-                source_text_hash = EXCLUDED.source_text_hash,
+                title = EXCLUDED.title,
+                description = EXCLUDED.description,
                 role_category = EXCLUDED.role_category,
                 location_city = EXCLUDED.location_city,
                 salary_range = EXCLUDED.salary_range,
                 employment_type = EXCLUDED.employment_type,
-                parser_version = EXCLUDED.parser_version,
-                job_index = EXCLUDED.job_index,
-                needs_review = EXCLUDED.needs_review,
-                updated_at = NOW();
+                contact_info = EXCLUDED.contact_info,
+                contact_phone = EXCLUDED.contact_phone,
+                contact_telegram = EXCLUDED.contact_telegram,
+                contact_whatsapp = EXCLUDED.contact_whatsapp,
+                split_index = EXCLUDED.split_index,
+                status = EXCLUDED.status,
+                renewed_at = NOW();
 
             v_job_ids := array_append(v_job_ids, COALESCE(v_record->>'id', gen_random_uuid()));
         END LOOP;
@@ -305,38 +314,43 @@ BEGIN
         FOREACH v_record SLICE 1 IN ARRAY (p_records::jsonb[])
         LOOP
             INSERT INTO public.job_offers (
-                id, source, contact_info, source_text_hash, source_message_key,
-                source_posted_at, role_category, location_city, salary_range,
-                employment_type, created_at, parser_version, job_index, needs_review
+                id, title, description, role_category, location_city, salary_range,
+                employment_type, source, created_at, contact_info,
+                contact_phone, contact_telegram, contact_whatsapp,
+                telegram_message_key, split_index, status
             )
             VALUES (
                 COALESCE(v_record->>'id', gen_random_uuid())::uuid,
-                'telegram',
-                v_record->>'contact_info',
-                v_record->>'source_text_hash',
-                p_message_key,
-                v_record->>'source_posted_at',
+                v_record->>'title',
+                v_record->>'description',
                 v_record->>'role_category',
                 v_record->>'location_city',
                 v_record->>'salary_range',
                 v_record->>'employment_type',
+                'telegram',
                 v_record->>'created_at',
-                p_parser_version,
+                v_record->>'contact_info',
+                v_record->>'contact_phone',
+                v_record->>'contact_telegram',
+                v_record->>'contact_whatsapp',
+                p_message_key,
                 (v_record->>'job_index')::integer,
-                (v_record->>'needs_review')::boolean
+                COALESCE(v_record->>'status', v_state)
             )
             ON CONFLICT (id) DO UPDATE SET
-                source = EXCLUDED.source,
-                contact_info = EXCLUDED.contact_info,
-                source_text_hash = EXCLUDED.source_text_hash,
+                title = EXCLUDED.title,
+                description = EXCLUDED.description,
                 role_category = EXCLUDED.role_category,
                 location_city = EXCLUDED.location_city,
                 salary_range = EXCLUDED.salary_range,
                 employment_type = EXCLUDED.employment_type,
-                parser_version = EXCLUDED.parser_version,
-                job_index = EXCLUDED.job_index,
-                needs_review = EXCLUDED.needs_review,
-                updated_at = NOW();
+                contact_info = EXCLUDED.contact_info,
+                contact_phone = EXCLUDED.contact_phone,
+                contact_telegram = EXCLUDED.contact_telegram,
+                contact_whatsapp = EXCLUDED.contact_whatsapp,
+                split_index = EXCLUDED.split_index,
+                status = EXCLUDED.status,
+                renewed_at = NOW();
 
             v_job_ids := array_append(v_job_ids, COALESCE(v_record->>'id', gen_random_uuid()));
         END LOOP;
