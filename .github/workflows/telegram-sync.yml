@@ -1,8 +1,12 @@
 name: Telegram sync
 
 on:
+  # Primary trigger: Supabase pg_cron calls the workflow_dispatch API every
+  # 10 min (see proposals/02). GitHub's own `schedule` is best-effort and was
+  # observed firing only every 5-15 h, so it is kept only as an off-peak
+  # backstop (odd minutes avoid the top-of-hour congestion).
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17,47 * * * *'
   workflow_dispatch:
 
 concurrency:
