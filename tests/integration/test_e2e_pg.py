@@ -13,6 +13,7 @@ Run from the repo root:
 Requires `psql` and a superuser on a local server (it creates roles and databases).
 """
 import asyncio
+import json
 import os
 import subprocess
 import unittest
@@ -516,6 +517,56 @@ class K_PublishedReceiptsDeferredWhileAIDown(unittest.TestCase):
             asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='w3'))
         self.assertTrue(all(r['state'] == 'complete' for r in rows(db).values()),
                         Counter(r['state'] for r in rows(db).values()))
+
+
+class L_GroqBatchFallback(unittest.TestCase):
+    """Gemini batch fails -> Groq per post -> commit as AI output (real Postgres)."""
+
+    @staticmethod
+    async def groq_ok(text, api_key, model=None):
+        parsed = pipeline.fallback_post(text)
+        parsed.needs_review, parsed.review_reasons, parsed.classification = False, [], None
+        return parsed
+
+    def test_groq_output_is_published_active_and_marked_parsed(self):
+        db = fresh_db('e2e_l1')
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 21)], 'chan_a', -1001)
+        groq = AsyncMock(side_effect=self.groq_ok)
+        with AI_DOWN, patch.object(scraper, 'parse_jobs_with_groq_guarded', new=groq):
+            totals = asyncio.run(pipeline.drain_inbox_passes(
+                object(), db, 'native', owner='run', groq_api_key='gsk-test'))
+        state = rows(db)
+        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()))
+        self.assertEqual(totals['groq'], 20)
+        published = jobs(db)
+        self.assertTrue(published)
+        self.assertEqual({j['status'] for j in published}, {'active'})
+        self.assertEqual({json.loads(j['contact_info'])['parsing_status'] for j in published}, {'parsed'})
+        referenced = [j for r in state.values() for j in r['job_ids']]
+        self.assertEqual(sorted(referenced), sorted(j['id'] for j in published))
+
+    def test_groq_rate_limited_falls_back_locally_and_still_drains(self):
+        db = fresh_db('e2e_l2')
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 21)], 'chan_a', -1001)
+        calls = []
+
+        async def limited(text, api_key, model=None):
+            calls.append(text)
+            raise scraper.GroqAPIError(429, 'Groq API error: 429')
+
+        saved = scraper._GROQ_PAUSED_UNTIL
+        try:
+            scraper._GROQ_PAUSED_UNTIL = 0.0
+            with AI_DOWN, patch.object(scraper, 'parse_jobs_with_groq', new=limited):
+                totals = asyncio.run(pipeline.drain_inbox_passes(
+                    object(), db, 'native', owner='run', groq_api_key='gsk-test'))
+        finally:
+            scraper._GROQ_PAUSED_UNTIL = saved
+        self.assertLessEqual(len(calls), 3)               # breaker stops calls (3 may be in flight)
+        self.assertEqual(totals['groq'], 0)
+        state = rows(db)
+        self.assertTrue(all(r['state'] == 'complete' for r in state.values()))
+        self.assertEqual({j['status'] for j in jobs(db)}, {'pending'})
 
 
 if __name__ == '__main__':

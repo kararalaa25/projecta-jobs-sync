@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -45,6 +46,10 @@ GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 _MODEL_CACHE = WeakKeyDictionary()
 _WORKING_MODEL = None
 _DEAD_MODELS = set()
+# Groq circuit breaker for the batch path: a 429 pauses Groq briefly, an auth
+# failure (401/403) disables it for the rest of the process.
+GROQ_RATE_LIMIT_PAUSE_SECONDS = 60
+_GROQ_PAUSED_UNTIL = 0.0
 
 ROLES = Literal["Dentists", "Pharmacists", "Assistants & Techs", "Medical Reps", "Receptionists / Admin", "General Physicians"]
 SCHEDULES = Literal["Full-time", "Part-time", "Contract", "Internship", "Shift", "Day", "Evening", "Night"]
@@ -842,6 +847,40 @@ async def parse_jobs_batch(client, texts: list[str]) -> tuple[dict[int, ParsedPo
         return await _parse_after_timeout(client, texts)
 
 
+class GroqAPIError(ValueError):
+    """HTTP error from Groq; a ValueError so existing callers are unaffected."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+async def parse_jobs_with_groq_guarded(text: str, api_key: str | None,
+                                       model: str | None = None) -> "ParsedPost | None":
+    """Groq extraction for the batch path: returns None instead of raising.
+
+    Circuit breaker: a 429 pauses Groq for GROQ_RATE_LIMIT_PAUSE_SECONDS and a
+    401/403 disables it for this process, so a rate-limited or misconfigured
+    key cannot spend the drain budget on calls that are bound to fail.
+    """
+    global _GROQ_PAUSED_UNTIL
+    if not api_key or time.monotonic() < _GROQ_PAUSED_UNTIL:
+        return None
+    try:
+        return await parse_jobs_with_groq(text, api_key, model)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        status = getattr(exc, 'status', None)
+        if status == 429:
+            _GROQ_PAUSED_UNTIL = time.monotonic() + GROQ_RATE_LIMIT_PAUSE_SECONDS
+        elif status in (401, 403):
+            _GROQ_PAUSED_UNTIL = float('inf')
+        LOG.warning("Groq extraction failed (%s, status=%s); using local fallback",
+                    type(exc).__name__, status or 'n/a')
+        return None
+
+
 async def parse_jobs_with_groq(text: str, api_key: str, model: str | None = None) -> ParsedPost:
     """Parse a Telegram post using Groq's OpenAI-compatible Chat Completions API.
 
@@ -868,7 +907,7 @@ async def parse_jobs_with_groq(text: str, api_key: str, model: str | None = None
     async with httpx.AsyncClient(timeout=GROQ_TIMEOUT_SECONDS) as client:
         response = await client.post(GROQ_API_URL, headers=headers, json=payload)
         if response.status_code >= 400:
-            raise ValueError(f"Groq API error: {response.status_code} {response.text[:200]}")
+            raise GroqAPIError(response.status_code, f"Groq API error: {response.status_code} {response.text[:200]}")
         data = response.json()
         content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
         if not content:

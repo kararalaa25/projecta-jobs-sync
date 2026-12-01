@@ -36,6 +36,10 @@ CLAIM_LEASE_SECONDS = 300
 DRAIN_SECONDS = int(os.getenv('TELEGRAM_DRAIN_SECONDS', '540'))
 DRAIN_PASS_MIN_SECONDS = 200
 EXTRACTION_MIN_SECONDS = 30
+# After Gemini fails a whole batch in a run, later passes give it this much
+# time instead of the full budget (it is still tried every pass), so an
+# overloaded or rate-limited Gemini does not cap throughput.
+GEMINI_RETRY_BUDGET_SECONDS = 45
 DRAIN_MAX_PASSES = int(os.getenv('TELEGRAM_DRAIN_MAX_PASSES', '40'))
 
 # Per-item timeout so a single slow Gemini extraction cannot block the semaphore
@@ -647,6 +651,16 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         review_reasons = list(getattr(parsed,'review_reasons',[]) or [])
         LOG.warning('AI extraction unavailable; publishing fallback (%s)',error)
 
+    # Batch path: Gemini -> Groq -> local fallback. When the batch extraction
+    # failed for this post, try Groq on it before the deterministic parser.
+    used_groq = False
+    if (batch_failure and groq_api_key and parsed is None and not prefiltered
+            and text.strip() and scraper.ingestion_allowed(text)):
+        set_stage('parse')
+        groq_parsed = await scraper.parse_jobs_with_groq_guarded(text, groq_api_key, groq_model)
+        if groq_parsed is not None:
+            parsed, batch_failure, used_groq = groq_parsed, None, True
+
     # The local gate and a failed batch both avoid any per-message provider call.
     if prefiltered or not scraper.ingestion_allowed(text):
         parsed = scraper.ParsedPost(jobs=[])
@@ -735,7 +749,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     if outcome == 'claim_lost':
         LOG.warning('Commit skipped for %s: claim lost to another worker', receipt.get('message_key'))
     return {'outcome':result,'jobs':len(records) if published else 0,
-            'retry':fallback and outcome != 'claim_lost','claim_lost':outcome == 'claim_lost','needs_review':needs_review,'review_reasons':review_reasons,
+            'retry':fallback and outcome != 'claim_lost','claim_lost':outcome == 'claim_lost','groq':used_groq,'needs_review':needs_review,'review_reasons':review_reasons,
             'classification':classification,'filtered':prefiltered or not scraper.ingestion_allowed(text)}
 
 
@@ -809,7 +823,7 @@ async def release_claims(db, rows):
 
 async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
                       groq_api_key: str | None = None, groq_model: str | None = None,
-                      owner: str | None = None):
+                      owner: str | None = None, extraction_seconds: float | None = None):
     if owner is None:
         owner = str(uuid4())
     now_dt = datetime.now(timezone.utc)
@@ -880,6 +894,8 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
         # extraction + the processing budget always fit inside the claim lease.
         # On overrun the batch fails over to the deterministic fallback.
         extraction_budget = max(EXTRACTION_MIN_SECONDS, CLAIM_LEASE_SECONDS - budget_seconds - 60)
+        if extraction_seconds is not None:
+            extraction_budget = min(extraction_budget, extraction_seconds)
         try:
             async with asyncio.timeout(extraction_budget):
                 parsed_results, batch_errors = await scraper.parse_jobs_batch(
@@ -957,11 +973,11 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
             'deferred':len(pending_tasks)+deferred_limit,'review_held':held_count+sum(o.get('held',False) for o in outcomes),
             'filtered':sum(o.get('filtered',False) for o in outcomes),
             'batched':len(selected),'batch_error':batch_failure,'batch_errors':len(batch_errors),
-            'duplicates':len(duplicates)}
+            'duplicates':len(duplicates),'groq':sum(bool(o.get('groq')) for o in outcomes)}
 
 
 _SUMMED_KEYS = ('processed', 'jobs', 'retrying', 'failed', 'deferred', 'review_held',
-                'filtered', 'batched', 'batch_errors', 'duplicates')
+                'filtered', 'batched', 'batch_errors', 'duplicates', 'groq')
 
 
 async def drain_inbox_passes(gemini, db, storage, *, deadline=None, limit=BATCH_SIZE,
@@ -984,11 +1000,16 @@ async def drain_inbox_passes(gemini, db, storage, *, deadline=None, limit=BATCH_
     if deadline is None:
         deadline = loop.time() + DRAIN_SECONDS
     max_passes = DRAIN_MAX_PASSES if max_passes is None else max_passes
-    totals, passes = {}, 0
+    totals, passes, extraction_seconds = {}, 0, None
     while True:
         result = await drain_inbox(gemini, db, storage, limit=limit, budget_seconds=budget_seconds,
-                                   groq_api_key=groq_api_key, groq_model=groq_model, owner=owner)
+                                   groq_api_key=groq_api_key, groq_model=groq_model, owner=owner,
+                                   extraction_seconds=extraction_seconds)
         passes += 1
+        # Whole-batch Gemini failure: give it a short window on later passes
+        # (still tried every pass); restore the full budget once it works.
+        if result.get('batched'):
+            extraction_seconds = GEMINI_RETRY_BUDGET_SECONDS if result.get('batch_error') else None
         for key, value in result.items():
             if key in _SUMMED_KEYS:
                 totals[key] = totals.get(key, 0) + (value or 0)
