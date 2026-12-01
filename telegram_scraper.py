@@ -31,8 +31,12 @@ from supabase import create_client
 from telethon import TelegramClient, errors as telegram_errors
 
 LOG = logging.getLogger("telegram_scraper")
-MODEL = "gemini-2.5-flash"
-FALLBACK_MODELS = (MODEL, "models/" + MODEL, "gemini-1.5-flash", "models/gemini-1.5-flash")
+# Stable Gemini API model codes (ai.google.dev/gemini-api/docs/models, checked
+# 2026-12-01). gemini-1.5-flash is long retired, and gemini-2.5-flash /
+# gemini-2.5-flash-lite return 404 for this project's key. Override with the
+# TELEGRAM_GEMINI_MODEL repository variable; listed models are still tried after these.
+MODEL = "gemini-3.6-flash"
+FALLBACK_MODELS = (MODEL, "gemini-3.8-flash", "gemini-3.5-flash-lite")
 MODEL_CANDIDATE_LIMIT = 8
 GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
 GROQ_MODEL_FALLBACK = "openai/gpt-oss-20b"
@@ -238,13 +242,28 @@ def native_contact_fields(contacts: dict, storage: str) -> dict:
     return contacts if storage == "native_contacts" else {}
 
 
+def _bare_model(name):
+    return name[len('models/'):] if name.startswith('models/') else name
+
+
 def model_candidates(listed=()):
-    """Pinned and known-good models first; skip known 404s and cap the attempts."""
+    """Pinned, working, then known-stable models, then the key's listed models.
+
+    Known-stable codes come before the listing so a retired-but-still-listed
+    model (404) or an overloaded alias (503) does not burn the attempt budget
+    first. 'x' and 'models/x' are the same model and are tried once. Known 404s
+    are skipped and the attempts are capped.
+    """
     pinned = os.getenv('TELEGRAM_GEMINI_MODEL', '').strip()
-    names = list(dict.fromkeys(
-        [name for name in (pinned, _WORKING_MODEL) if name]
-        + list(listed) + list(FALLBACK_MODELS)))
-    return [name for name in names if name not in _DEAD_MODELS][:MODEL_CANDIDATE_LIMIT]
+    names, seen = [], set()
+    for name in ([n for n in (pinned, _WORKING_MODEL) if n]
+                 + list(FALLBACK_MODELS) + list(listed)):
+        bare = _bare_model(name)
+        if bare in seen or name in _DEAD_MODELS or bare in _DEAD_MODELS:
+            continue
+        seen.add(bare)
+        names.append(name)
+    return names[:MODEL_CANDIDATE_LIMIT]
 
 
 async def discover_models(client) -> list[str]:
@@ -268,7 +287,10 @@ async def discover_models(client) -> list[str]:
         listed = flash + other
     except Exception as exc:
         LOG.warning("Model discovery unavailable (%s); using fallback names", type(exc).__name__)
-    return model_candidates(listed)
+    candidates = model_candidates(listed)
+    LOG.info("Gemini candidates: %s (listed by API: %d)",
+             ', '.join(re.sub(r'[^A-Za-z0-9._/-]', '', n)[:60] for n in candidates), len(listed))
+    return candidates
 
 
 async def _parse_schema(client, text: str, schema, prompt, max_chars: int = 20000):
@@ -301,6 +323,8 @@ async def _parse_schema(client, text: str, schema, prompt, max_chars: int = 2000
                         raise ValueError("Gemini returned no JSON")
                     job = schema.model_validate_json(response.text)
                     # Reuse the working model; never revisit a known 404 in this process.
+                    if _WORKING_MODEL != model:
+                        LOG.info("Gemini model in use: %s", re.sub(r'[^A-Za-z0-9._/-]', '', str(model))[:80])
                     _WORKING_MODEL = model
                     if model in _MODEL_CACHE[client]:
                         _MODEL_CACHE[client].remove(model)

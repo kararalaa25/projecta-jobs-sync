@@ -400,5 +400,123 @@ class H_ExceptionFallbackKeepsClaim(unittest.TestCase):
         self.assertTrue(str(r['error_type']).startswith('failed:'), r['error_type'])
 
 
+class I_MultiPassDrain(unittest.TestCase):
+    def test_one_call_drains_a_multi_batch_backlog(self):
+        db = fresh_db('e2e_i1')
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 51)], 'chan_a', -1001)
+        with AI_DOWN:
+            totals = asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='run-1'))
+        state = rows(db)
+        self.assertGreaterEqual(totals['passes'], 4)           # 50 receipts / 15 per pass
+        self.assertEqual(totals['processed'], 50)
+        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()),
+                        Counter(r['state'] for r in state.values()))
+        published = jobs(db)
+        referenced = [j for r in state.values() for j in r['job_ids']]
+        self.assertEqual(sorted(referenced), sorted(j['id'] for j in published))
+        self.assertEqual(totals['jobs'], len(published))
+
+    def test_two_concurrent_multi_pass_runs_never_double_publish(self):
+        db = fresh_db('e2e_i2')
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 61)], 'chan_a', -1001)
+        commits = []
+        real_commit = pipeline.commit_jobs
+
+        def spy(db_, receipt, records, *a, **k):
+            outcome = real_commit(db_, receipt, records, *a, **k)
+            commits.append((receipt['message_key'], pipeline.rpc_outcome(outcome)))
+            return outcome
+
+        async def both():
+            return await asyncio.gather(
+                pipeline.drain_inbox_passes(object(), db, 'native', owner='A'),
+                pipeline.drain_inbox_passes(object(), db, 'native', owner='B'))
+
+        with AI_DOWN, patch.object(pipeline, 'commit_jobs', new=spy):
+            a, b = asyncio.run(both())
+            asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='C'))
+        completes = Counter(k for k, o in commits if o == 'complete')
+        self.assertEqual(max(completes.values()), 1)
+        state = rows(db)
+        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()))
+        self.assertEqual(len(completes), 60)
+        published = jobs(db)
+        self.assertEqual(len(published), len({j['id'] for j in published}))
+
+
+class J_ReviewHoldForPublishedReceipts(unittest.TestCase):
+    def test_partial_group_change_is_parked_and_stops_taking_slots(self):
+        db = fresh_db('e2e_j')
+        enqueue(db, [post(1, job_text(1))], 'chan_a', -1001)
+        with AI_DOWN:
+            asyncio.run(drain_until_idle(db, 'w0'))
+        key = scraper.message_key(-1001, 'chan_a', 1)
+        published_before = sorted((j['id'], j['title'], j['status']) for j in jobs(db))
+        # Simulate a published 3-job group re-queued (e.g. parser bump) whose
+        # AI re-extraction now yields fewer jobs -> 'partial_group_change'.
+        db.run("""
+          insert into public.job_offers(id,title,description,role_category,location_city,contact_info,source,status)
+          values ('aaaaaaaa-0000-0000-0000-000000000001','extra 1','d','r','c','{}','telegram','active'),
+                 ('aaaaaaaa-0000-0000-0000-000000000002','extra 2','d','r','c','{}','telegram','active');
+          update public.telegram_ingestion_messages
+             set state='pending', parser_version=3, next_attempt_at=now(),
+                 job_ids = job_ids || '{aaaaaaaa-0000-0000-0000-000000000001,aaaaaaaa-0000-0000-0000-000000000002}'::uuid[]
+           where message_key=%s;
+          select 1""" % pgbridge.lit(key))
+        group_before = rows(db)[key]['job_ids']
+        jobs_before = sorted((j['id'], j['title'], j['status']) for j in jobs(db))
+        # AI is up this time and extracts only 1 job for the 3-job group.
+        ai_one_job = AsyncMock(return_value=({0: pipeline.fallback_post(job_text(1))}, {}))
+        with patch.object(scraper, 'parse_jobs_batch', new=ai_one_job):
+            first = asyncio.run(pipeline.drain_inbox(object(), db, 'native', owner='w1'))
+        r = rows(db)[key]
+        self.assertEqual(first['review_held'], 1)
+        self.assertEqual(r['state'], 'retry')
+        self.assertEqual(r['error_type'], 'review:partial_group_change')
+        self.assertIsNone(r['claim_token'])
+        self.assertEqual(r['job_ids'], group_before)                      # group untouched
+        self.assertEqual(sorted((j['id'], j['title'], j['status']) for j in jobs(db)), jobs_before)
+        # It is never claimed again, so it no longer takes a drain slot.
+        self.assertEqual(asyncio.run(pipeline.claim_inbox(db, 'w2', 15, 5, 300)), [])
+        self.assertTrue(set(j[0] for j in published_before) <= set(group_before))
+
+
+class K_PublishedReceiptsDeferredWhileAIDown(unittest.TestCase):
+    def test_requeued_published_receipt_keeps_its_live_jobs(self):
+        db = fresh_db('e2e_k')
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 4)], 'chan_a', -1001)
+        with AI_DOWN:
+            asyncio.run(drain_until_idle(db, 'w0'))
+        # Pretend these were AI-extracted and live: distinctive titles, active.
+        db.run("update public.job_offers set title = 'AI: ' || title, status = 'active', "
+               "contact_info = jsonb_set(contact_info::jsonb, '{parsing_status}', to_jsonb('parsed'::text))::text; "
+               "update public.telegram_ingestion_messages set state='pending', parser_version=3, "
+               "next_attempt_at=now(); select 1")
+        live_before = sorted((j['id'], j['title'], j['status'], j['description']) for j in jobs(db))
+        groups_before = {k: r['job_ids'] for k, r in rows(db).items()}
+        with AI_DOWN:
+            totals = asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='w1'))
+        self.assertEqual(totals['jobs'], 0)
+        self.assertEqual(sorted((j['id'], j['title'], j['status'], j['description']) for j in jobs(db)),
+                         live_before)                                   # live jobs untouched
+        for key, r in rows(db).items():
+            self.assertEqual(r['job_ids'], groups_before[key])
+            self.assertEqual(r['state'], 'retry')
+            self.assertTrue(r['error_type'].startswith('deferred:ai_unavailable:'), r['error_type'])
+            self.assertIsNone(r['claim_token'])
+            self.assertGreater(datetime.fromisoformat(r['next_attempt_at']), datetime.now(timezone.utc))
+        # Backed off: not claimable again until due.
+        self.assertEqual(asyncio.run(pipeline.claim_inbox(db, 'w2', 15, 5, 300)), [])
+        # When due and AI is back, it is re-extracted and completed normally.
+        db.run("update public.telegram_ingestion_messages set next_attempt_at = now() - interval '1 second'; select 1")
+        async def ai_extract(client, texts):
+            return {i: pipeline.fallback_post(t) for i, t in enumerate(texts)}, {}
+        ai_back = AsyncMock(side_effect=ai_extract)
+        with patch.object(scraper, 'parse_jobs_batch', new=ai_back):
+            asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='w3'))
+        self.assertTrue(all(r['state'] == 'complete' for r in rows(db).values()),
+                        Counter(r['state'] for r in rows(db).values()))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -524,7 +524,10 @@ class DrainBacklogTest(unittest.TestCase):
             return {'outcome': 'complete', 'jobs': 0, 'retry': False, 'filtered': False}
 
         async def run():
+            # One pass: this fake DB never completes rows, so a second pass would
+            # re-claim the same 15 (multi-pass behaviour is tested separately).
             with patch.object(pipeline, 'process_receipt', new=fake_process), \
+                 patch.object(pipeline, 'DRAIN_MAX_PASSES', 1), \
                  patch.object(scraper, 'parse_jobs_batch',
                               new=AsyncMock(return_value=({}, {}))) as parse:
                 result = await sync.drain_backlog(self._DB(rows), ['chan-a'], force=True)

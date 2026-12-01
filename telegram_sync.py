@@ -22,10 +22,21 @@ CONTROL_DEFAULTS = {'sync_enabled': True, 'schedule_enabled': False,
 SCHEMA_MISSING_CODES = {'42P01', '42703', 'PGRST202', 'PGRST204', 'PGRST205'}
 
 # Maximum age for a sync lease before it is considered stale and reclaimable.
-LEASE_STALE_SECONDS = 420  # 7 minutes, slightly above the 6-minute claim TTL
+LEASE_STALE_SECONDS = 420  # a lease that expired 7+ minutes ago (any lease length) is stale
 
 # Default Groq model for fallback extraction
 GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
+
+# Run timing. One scheduled run scrapes (<= SCRAPE_SECONDS), then drains in
+# multiple passes for up to TELEGRAM_DRAIN_SECONDS (same env var as
+# telegram_pipeline.DRAIN_SECONDS). RUN_SLACK_SECONDS lets a pass started just
+# before the deadline finish (a pass always fits in the 300s claim lease).
+# The sync-control lease outlives the whole run; the workflow's
+# timeout-minutes (15) outlives the lease.
+SCRAPE_SECONDS = 100
+RUN_SLACK_SECONDS = 120
+SYNC_LEASE_SECONDS = (SCRAPE_SECONDS + int(os.getenv('TELEGRAM_DRAIN_SECONDS', '540'))
+                      + RUN_SLACK_SECONDS + 60)
 
 
 def utcnow():
@@ -196,7 +207,8 @@ async def scheduled_sync(db, owner, channels, force=False):
                 {'lease_owner': None, 'lease_until': None, 'last_error': reason,
                  'last_summary': skipped_summary(reason)}).eq('id', 1).eq('lease_owner', owner).execute())
         return skipped_summary(reason)
-    from telegram_pipeline import drain_inbox, reconcile_missing_jobs, cleanup_stuck_retries, BATCH_SIZE
+    from telegram_pipeline import (drain_inbox_passes, reconcile_missing_jobs, cleanup_stuck_retries,
+                                   BATCH_SIZE, DRAIN_SECONDS)
     gemini = None
     outcomes, pipeline = [], {}
     error = None
@@ -213,12 +225,14 @@ async def scheduled_sync(db, owner, channels, force=False):
         async def sync(channel):
             async with gate:
                 return await sync_public_channel(db,channel,storage)
-        async with asyncio.timeout(300):
+        # Scrape (<=100s) + cleanup/reconcile + multi-pass drain (DRAIN_SECONDS),
+        # plus slack for the last pass to finish. SYNC_LEASE covers all of it.
+        async with asyncio.timeout(SCRAPE_SECONDS + DRAIN_SECONDS + RUN_SLACK_SECONDS):
             # Persist all fetched messages before spending the remaining budget on AI.
             # Channel failures must never prevent draining the existing pending backlog.
             scrape_error = None
             try:
-                async with asyncio.timeout(100):
+                async with asyncio.timeout(SCRAPE_SECONDS):
                     outcomes = await asyncio.gather(*(sync(c) for c in channels))
             except TimeoutError:
                 scrape_error = error = 'fetch_timeout'
@@ -240,7 +254,7 @@ async def scheduled_sync(db, owner, channels, force=False):
             except Exception as exc:
                 LOG.warning('Reconciliation unavailable (%s)', type(exc).__name__)
             try:
-                pipeline = await drain_inbox(gemini,db,storage,limit=BATCH_SIZE,budget_seconds=90,
+                pipeline = await drain_inbox_passes(gemini,db,storage,limit=BATCH_SIZE,budget_seconds=90,
                     groq_api_key=os.environ.get("GROQ_API_KEY"),
                     groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT),
                     owner=owner)
@@ -278,7 +292,7 @@ async def drain_backlog(db, channels, force=False):
     reason = await asyncio.to_thread(lambda: sync_gate_reason(load_sync_control(db), force=force))
     if reason:
         return skipped_summary(reason)
-    from telegram_pipeline import drain_inbox, BATCH_SIZE
+    from telegram_pipeline import drain_inbox_passes, BATCH_SIZE, DRAIN_SECONDS
     gemini = None
     pipeline = {}
     error = None
@@ -292,10 +306,11 @@ async def drain_backlog(db, channels, force=False):
         except Exception as exc:
             LOG.warning('Gemini unavailable; extraction will retry (%s)', type(exc).__name__)
         try:
-            pipeline = await drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=90,
-                groq_api_key=os.environ.get("GROQ_API_KEY"),
-                groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT),
-                owner=str(uuid4()))
+            async with asyncio.timeout(DRAIN_SECONDS + RUN_SLACK_SECONDS):
+                pipeline = await drain_inbox_passes(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=90,
+                    groq_api_key=os.environ.get("GROQ_API_KEY"),
+                    groq_model=os.environ.get("GROQ_MODEL", GROQ_MODEL_DEFAULT),
+                    owner=str(uuid4()))
         except TimeoutError:
             error = 'drain_timeout'
             pipeline = pipeline or {'processed': 0, 'jobs': 0, 'retrying': 0, 'failed': 0,
@@ -413,7 +428,7 @@ def main() -> int:
     owner = str(uuid4())
     now = utcnow().isoformat()
     claimed = db.table('telegram_sync_control').update({
-        'lease_owner': owner, 'lease_until': (utcnow() + timedelta(minutes=6)).isoformat(),
+        'lease_owner': owner, 'lease_until': (utcnow() + timedelta(seconds=SYNC_LEASE_SECONDS)).isoformat(),
     }).eq('id', 1).or_(f'lease_until.is.null,lease_until.lt.{now}').execute().data
     if not claimed:
         # Lease is held by another process: still drain the pending backlog

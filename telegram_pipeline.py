@@ -30,6 +30,14 @@ RETRY_SLOT_CAP = 5
 # never loses ownership mid-processing. Expired claims are re-claimable.
 CLAIM_LEASE_SECONDS = 300
 
+# Multi-pass draining: one scheduled run keeps draining fresh batches until the
+# queue is below threshold, a pass makes no progress, or the run's drain budget
+# is spent. A pass is started only with at least DRAIN_PASS_MIN_SECONDS left.
+DRAIN_SECONDS = int(os.getenv('TELEGRAM_DRAIN_SECONDS', '540'))
+DRAIN_PASS_MIN_SECONDS = 200
+EXTRACTION_MIN_SECONDS = 30
+DRAIN_MAX_PASSES = int(os.getenv('TELEGRAM_DRAIN_MAX_PASSES', '40'))
+
 # Per-item timeout so a single slow Gemini extraction cannot block the semaphore
 # or exhaust the drain budget. It must exceed the internal provider chain
 # (_parse_schema 45s for Gemini + 15s Groq fallback ~60s) so a slow Gemini call
@@ -472,13 +480,54 @@ def published_source_hashes(db, receipt):
     return hashes
 
 
+def published_ai_group_unchanged(db, receipt):
+    """True when the receipt's published group contains live AI-extracted jobs
+    and the post text has not been edited since they were published.
+
+    Only AI output (contact_info.parsing_status == 'parsed') is worth protecting
+    from a fallback rewrite; fallback ('retry') and raw ('unparsed') jobs are
+    rewritten as before. Edited = a live job records a different source hash.
+    False when no prior job is live (e.g. deleted, so reconcile republishes).
+    A failed read counts as protected so live jobs are never overwritten blind.
+    """
+    ids = receipt.get('job_ids') or []
+    if not ids:
+        return False
+    try:
+        rows = db.table('job_offers').select('id,contact_info').in_('id', ids).execute().data or []
+    except Exception:
+        return True
+    ai_parsed, hashes = False, set()
+    for row in rows:
+        try:
+            info = json.loads(row.get('contact_info') or '{}')
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        ai_parsed = ai_parsed or info.get('parsing_status') == 'parsed'
+        if info.get('source_text_hash'):
+            hashes.add(info['source_text_hash'])
+    if not ai_parsed:
+        return False
+    return not hashes or receipt.get('source_hash') in hashes
+
+
 def hold_receipt(db, receipt, reason, claim_token: str | None = None):
-    """Park a receipt for review, with backoff, without touching published work.
+    """Park a receipt in the non-retrying review hold, without touching published work.
+
+    The receipt moves to state='retry' with error_type 'review:<reason>'.
+    claim_telegram_inbox never claims review:% rows, so a held receipt stops
+    taking drain slots until an operator (or an edit, which re-enqueues it as
+    pending) releases it. Only the receipt row is written: its job_ids and the
+    already-published job_offers rows are left exactly as they are, so a
+    receipt that already has published jobs is parked too instead of being
+    re-claimed on every run.
 
     The update is gated on claim_token so a stale worker cannot move a receipt
-    it no longer owns into the retry state.
+    it no longer owns into the review hold.
     """
-    if receipt.get('state') == 'complete' or receipt.get('job_ids'):
+    if receipt.get('state') == 'complete':
         return None
     if not claim_token:
         LOG.warning('Hold not recorded for %s: no claim_token', receipt.get('message_key'))
@@ -581,6 +630,7 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
 
     def held(reason):
         set_stage('hold')
+        LOG.info('Receipt %s held for review: %s', receipt.get('message_key'), reason)
         hold_receipt(db, receipt, reason, claim_token=claim_token)
         return {'outcome':'held','jobs':0,'retry':True,'held':True,'reason':reason}
 
@@ -630,6 +680,23 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             await record_failed_receipt(db, receipt, exc, claim_token=claim_token,
                                         release_claim=False)
 
+    if fallback and error and prior_ids and await asyncio.to_thread(published_ai_group_unchanged, db, receipt):
+        # AI extraction is unavailable (error is set; explicit regex mode is not)
+        # and this receipt's live group holds AI-extracted jobs and its text is
+        # unchanged (a re-queue, not an edit). Edited posts, deleted groups and
+        # groups that only hold fallback/raw jobs still take the fallback path.
+        # The deterministic fallback reuses the same job ids, so
+        # committing it would overwrite AI-extracted live jobs with fallback
+        # text (or park the group when it yields fewer jobs). Instead defer:
+        # p_retry=true keeps job_ids and every published row untouched, moves
+        # the receipt to retry with backoff (bounded retry slots, so fresh
+        # posts keep priority) and releases the claim. It is re-extracted when
+        # AI is back; after MAX_ATTEMPTS it is dead-lettered with its jobs
+        # still published.
+        set_stage('commit')
+        reason = ('deferred:ai_unavailable:' + str(error or 'fallback'))[:100]
+        result = await retry_io(lambda:commit_jobs(db,receipt,[],True,reason,claim_token=claim_token))
+        return {'outcome':result,'jobs':0,'retry':True,'deferred_published':True,'filtered':False}
     if prior_ids and records and len(records) < len(prior_ids):
         return held('partial_group_change')
     set_stage('deletion')
@@ -809,9 +876,14 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
 
     parsed_results, batch_errors, batch_failure = {}, {}, None
     if selected:
+        # Bound extraction (including the timeout split into smaller calls) so
+        # extraction + the processing budget always fit inside the claim lease.
+        # On overrun the batch fails over to the deterministic fallback.
+        extraction_budget = max(EXTRACTION_MIN_SECONDS, CLAIM_LEASE_SECONDS - budget_seconds - 60)
         try:
-            parsed_results, batch_errors = await scraper.parse_jobs_batch(
-                gemini, [active[index]['raw_text'] for index in selected])
+            async with asyncio.timeout(extraction_budget):
+                parsed_results, batch_errors = await scraper.parse_jobs_batch(
+                    gemini, [active[index]['raw_text'] for index in selected])
         except Exception as exc:
             batch_failure = type(exc).__name__
 
@@ -886,3 +958,55 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
             'filtered':sum(o.get('filtered',False) for o in outcomes),
             'batched':len(selected),'batch_error':batch_failure,'batch_errors':len(batch_errors),
             'duplicates':len(duplicates)}
+
+
+_SUMMED_KEYS = ('processed', 'jobs', 'retrying', 'failed', 'deferred', 'review_held',
+                'filtered', 'batched', 'batch_errors', 'duplicates')
+
+
+async def drain_inbox_passes(gemini, db, storage, *, deadline=None, limit=BATCH_SIZE,
+                             budget_seconds=60, groq_api_key: str | None = None,
+                             groq_model: str | None = None, owner: str | None = None,
+                             max_passes: int | None = None):
+    """Drain fresh batches until the backlog is below threshold or time runs out.
+
+    Each pass is a normal drain_inbox call: it claims its own rows (new claim
+    tokens and leases), processes them within the lease, and releases or
+    commits every claim before the next pass starts. Stops when:
+      - a pass reports below_threshold (nothing worth a batch is due),
+      - a pass processed nothing or only failures (no progress; avoid hammering
+        a failing database or provider),
+      - fewer than DRAIN_PASS_MIN_SECONDS remain before the deadline, or
+      - max_passes is reached.
+    The first pass always runs, exactly like the previous single-pass drain.
+    """
+    loop = asyncio.get_running_loop()
+    if deadline is None:
+        deadline = loop.time() + DRAIN_SECONDS
+    max_passes = DRAIN_MAX_PASSES if max_passes is None else max_passes
+    totals, passes = {}, 0
+    while True:
+        result = await drain_inbox(gemini, db, storage, limit=limit, budget_seconds=budget_seconds,
+                                   groq_api_key=groq_api_key, groq_model=groq_model, owner=owner)
+        passes += 1
+        for key, value in result.items():
+            if key in _SUMMED_KEYS:
+                totals[key] = totals.get(key, 0) + (value or 0)
+            elif key == 'batch_error':
+                totals[key] = value or totals.get(key)
+            else:
+                totals[key] = value  # status / queued / oldest_age_seconds: last pass wins
+        processed = result.get('processed', 0) or 0
+        if result.get('status') == 'below_threshold':
+            break
+        if processed == 0 or processed <= (result.get('failed', 0) or 0):
+            break
+        if passes >= max_passes:
+            break
+        remaining = deadline - loop.time()
+        if remaining < DRAIN_PASS_MIN_SECONDS:
+            break
+        LOG.info('Drain pass %d done (processed=%d, jobs=%d); %.0fs left, starting next pass',
+                 passes, processed, result.get('jobs', 0) or 0, remaining)
+    totals['passes'] = passes
+    return totals
