@@ -597,6 +597,65 @@ def cleanup_stuck_retries(db):
         return None
 
 
+# Review flags are recorded per POST, but most only make a sibling or a
+# dropped fragment uncertain. A record from such a post is published when it
+# stands on its own; HARD flags keep the whole post pending for a moderator.
+HARD_REVIEW_REASONS = frozenset({
+    'classification_conflict',     # model contradicted itself about what the post is
+    'multi_section_excerpt',       # one record may merge two separate offers
+    'incomplete_numbered_offers',  # numbered offers were missed
+    'ambiguous_shared_contact',    # the shared contact may belong to another role
+    'no_grounded_offerings',
+})
+
+
+def record_initial_status(record, review_reasons, classification, fallback):
+    """'active' or 'pending' for one extracted record.
+
+    - Regex/raw fallback output is always pending (AI re-extraction promotes it).
+    - A clean post (no review reasons, not mixed) publishes exactly as before.
+    - Otherwise publish only when no HARD reason is present and the record is
+      self-sufficient: an AI job_offer with a title, a canonical role and a contact.
+    """
+    if fallback:
+        return 'pending'
+    reasons = set(review_reasons or [])
+    if not reasons and classification != 'mixed':
+        return 'active'
+    if reasons & HARD_REVIEW_REASONS:
+        return 'pending'
+    try:
+        meta = json.loads(record.get('contact_info') or '{}')
+    except (TypeError, ValueError):
+        return 'pending'
+    if not isinstance(meta, dict):
+        return 'pending'
+    if meta.get('parsing_status') != 'parsed' or meta.get('disposition') != 'job_offer':
+        return 'pending'
+    if not (record.get('title') or '').strip() or not (record.get('role_category') or '').strip():
+        return 'pending'
+    contact = any(record.get(k) for k in ('contact_phone', 'contact_whatsapp', 'contact_telegram')) \
+        or any(meta.get(k) for k in ('phone', 'whatsapp', 'telegram'))
+    return 'active' if contact else 'pending'
+
+
+def prior_jobs_public(db, receipt):
+    """True when any previously published job of this receipt is live (active).
+
+    Holds exist to protect what visitors already see. When every prior job is
+    still pending (never public), an AI re-extraction may replace or retire it.
+    A failed read counts as public, so live jobs are never removed blind.
+    """
+    ids = receipt.get('job_ids') or []
+    if not ids:
+        return False
+    try:
+        rows = db.table('job_offers').select('status').in_('id', ids).execute().data or []
+    except Exception:
+        return True
+    return any(row.get('status') == 'active' for row in rows)
+
+
 def deletion_decision(db, receipt, text, records):
     """Return 'delete' only for a verified whole-post closure, else 'hold'."""
     prior = receipt.get('job_ids') or []
@@ -711,10 +770,12 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         reason = ('deferred:ai_unavailable:' + str(error or 'fallback'))[:100]
         result = await retry_io(lambda:commit_jobs(db,receipt,[],True,reason,claim_token=claim_token))
         return {'outcome':result,'jobs':0,'retry':True,'deferred_published':True,'filtered':False}
-    if prior_ids and records and len(records) < len(prior_ids):
+    if (prior_ids and records and len(records) < len(prior_ids)
+            and await asyncio.to_thread(prior_jobs_public, db, receipt)):
         return held('partial_group_change')
     set_stage('deletion')
-    if prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold':
+    if (prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold'
+            and await asyncio.to_thread(prior_jobs_public, db, receipt)):
         return held('nonoffer_reclassification')
     if not records:
         # Non-job / agency / distributor solicitations and posts with no
@@ -733,7 +794,9 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
                     'review_reasons':review_reasons,'filtered':False}
 
-    needs_pending = bool(needs_review or classification == 'mixed' or fallback)
+    for record in records:
+        record['initial_status'] = record_initial_status(record, review_reasons, classification, fallback)
+    needs_pending = any(r['initial_status'] != 'active' for r in records) or (fallback and not records)
     set_stage('commit')
     try:
         # Publish in this run; uncertain records are inserted as pending, not retried.
