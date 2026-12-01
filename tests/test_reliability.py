@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from uuid import uuid4
+
 import telegram_pipeline as pipeline
 import telegram_scraper as scraper
 
@@ -18,7 +20,7 @@ def due_row(index, age_minutes=1, channel='chan-a', attempts=0):
     return {'message_key': f'{channel}:{index}', 'channel': channel, 'message_id': index,
             'chat_id': -10000000000 + index, 'raw_text': text, 'posted_at': posted.isoformat(),
             'observed_at': posted.isoformat(), 'source_hash': f'hash-{index}',
-            'attempts': attempts, 'state': 'pending'}
+            'attempts': attempts, 'state': 'pending', 'claim_token': None}
 
 
 class Query:
@@ -50,10 +52,10 @@ class Query:
         self.log.append(('or_', args))
         return self
 
-    def is_(self, *args):
+    def order(self, *args, **kwargs):
         return self
 
-    def order(self, *args, **kwargs):
+    def is_(self, column, value):
         return self
 
     def limit(self, *args):
@@ -68,32 +70,34 @@ class DB:
         self.rows = rows
         self.log = []
         self.updates = []
+        self.rpc_calls = []
 
     def table(self, name):
         return Query(list(self.rows), self.log)
 
-    def rpc(self, func, params):
-        if func == 'claim_telegram_inbox':
-            now = datetime.now(timezone.utc).isoformat()
-            p_limit = int(params.get('p_limit', 15))
-            p_retry_limit = int(params.get('p_retry_limit', 5))
-            eligible = []
-            for r in self.rows:
-                if r.get('state') not in ('pending', 'retry'):
-                    continue
-                if r.get('next_attempt_at', '') > now:
-                    continue
-                if int(r.get('attempts', 0)) >= 8:
-                    continue
-                if str(r.get('error_type') or '').startswith('review:'):
-                    continue
-                eligible.append(r)
-            eligible.sort(key=lambda r: r.get('observed_at', ''))
-            pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-            retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-            data = pending + retries
-            return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-        return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+    def rpc(self, name, params):
+        self.rpc_calls.append((name, params))
+        if name == 'claim_telegram_inbox':
+            owner = params.get('p_owner')
+            limit = params.get('p_limit', 15)
+            retry_limit = params.get('p_retry_limit', 5)
+            eligible = [
+                r for r in self.rows
+                if r.get('state') in ('pending', 'retry')
+                and int(r.get('attempts', 0) or 0) < 8
+                and not str(r.get('error_type') or '').startswith('review:%')
+            ]
+            eligible.sort(key=lambda r: str(r.get('observed_at') or ''))
+            pending = [r for r in eligible if r.get('state') == 'pending'][:limit]
+            retries = [r for r in eligible if r.get('state') == 'retry'][:retry_limit]
+            claimed = pending + retries
+            token = str(uuid4())
+            for r in claimed:
+                r['claim_token'] = token
+                r['lease_owner'] = owner
+                r['lease_until'] = 'far future'
+            return SimpleNamespace(data=claimed, execute=lambda: SimpleNamespace(data=claimed))
+        return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
 
 
 class Update:
@@ -105,15 +109,20 @@ class Update:
         self.db.updates.append((self.values, args))
         return self
 
+    def is_(self, *args):
+        self.db.updates.append(('is_', args))
+        return self
+
+    def lt(self, *args):
+        self.db.updates.append(('lt', args))
+        return self
+
     def neq(self, *args):
         self.db.updates.append(('neq', args))
         return self
 
     def or_(self, *args):
         self.db.updates.append(('or_', args))
-        return self
-
-    def is_(self, *args):
         return self
 
     def execute(self):
@@ -152,9 +161,12 @@ class CrossChannelBatchingTest(unittest.TestCase):
         self.assertEqual(len(receipts), 15)
         self.assertEqual({row['channel'] for row in receipts}, {'chan-a', 'chan-b', 'chan-c'})
         self.assertEqual({row['message_key'] for row in receipts}, {row['message_key'] for row in rows})
-        # With claim_telegram_inbox, attempts filtering happens inside the RPC,
-        # not in Python query chains. Verify RPC was called instead.
-        self.assertFalse(any(name == 'eq' and args[0] == 'channel' for name, args in db.log))
+        # Claim RPC was used instead of direct SELECT + lt filter
+        rpc_calls = [c for c in db.rpc_calls if c[0] == 'claim_telegram_inbox']
+        self.assertEqual(len(rpc_calls), 1)
+        # All rows were claimed (have claim_token)
+        for r in db.rows:
+            self.assertIsNotNone(r.get('claim_token'))
 
 
 class RetryCapTest(unittest.TestCase):
@@ -166,7 +178,7 @@ class RetryCapTest(unittest.TestCase):
     def test_hold_at_cap_uses_far_future_backoff(self):
         db = UpdateDB()
         receipt = due_row(1, attempts=pipeline.MAX_ATTEMPTS - 1)
-        pipeline.hold_receipt(db, receipt, 'review_required')
+        pipeline.hold_receipt(db, receipt, 'review_required', claim_token='tok-1')
         values = db.updates[0][0]
         self.assertTrue(str(values['error_type']).startswith('exhausted:'))
         self.assertGreater(datetime.fromisoformat(values['next_attempt_at']),
@@ -181,8 +193,40 @@ class RetryCapTest(unittest.TestCase):
     def test_failed_receipt_does_not_rewrite_completed_rows(self):
         db = UpdateDB()
         receipt = {**due_row(1), 'state': 'complete', 'job_ids': ['id-1']}
-        pipeline.hold_receipt(db, receipt, 'review_required')
+        pipeline.hold_receipt(db, receipt, 'review_required', claim_token='tok-1')
         self.assertEqual(db.updates, [])
+
+    def test_hold_without_claim_token_writes_nothing(self):
+        db = UpdateDB()
+        self.assertIsNone(pipeline.hold_receipt(db, due_row(1), 'review_required'))
+        self.assertIsNone(pipeline.hold_receipt(db, due_row(1), 'review_required', claim_token=None))
+        self.assertEqual(db.updates, [])
+
+    def test_failure_without_claim_token_writes_nothing(self):
+        db = UpdateDB()
+        result = asyncio.run(pipeline.record_failed_receipt(db, due_row(1), ValueError('boom')))
+        self.assertIsNone(result)
+        self.assertEqual(db.updates, [])
+
+    def test_failure_releases_claim_by_default(self):
+        db = UpdateDB()
+        asyncio.run(pipeline.record_failed_receipt(db, due_row(1), ValueError('boom'), claim_token='tok-1'))
+        values = db.updates[0][0]
+        for key in ('claim_token', 'lease_owner', 'lease_until'):
+            self.assertIn(key, values)
+            self.assertIsNone(values[key])
+
+    def test_failure_can_keep_claim_for_fallback_commit(self):
+        # process_receipt keeps the claim so its fallback commit can still use the token.
+        db = UpdateDB()
+        asyncio.run(pipeline.record_failed_receipt(db, due_row(1), ValueError('boom'),
+                                                   claim_token='tok-1', release_claim=False))
+        values = db.updates[0][0]
+        for key in ('claim_token', 'lease_owner', 'lease_until'):
+            self.assertNotIn(key, values)
+        self.assertEqual(values['attempts'], 1)
+        eq_args = [u[1] for u in db.updates if isinstance(u[0], dict)]
+        self.assertIn(('claim_token', 'tok-1'), eq_args)  # still token-gated
 
 
 class CleanupStuckRetriesTest(unittest.TestCase):
@@ -194,15 +238,23 @@ class CleanupStuckRetriesTest(unittest.TestCase):
         receipt['state'] = 'pending'
         receipt['next_attempt_at'] = pipeline.FUTURE_DUE
         pipeline.cleanup_stuck_retries(db)
-        # Each .update().eq().or_() chain appends 2 entries (eq, or_); 2 chains = 4
-        self.assertEqual(len(db.updates), 4)
-        # db.updates[0][0] and db.updates[2][0] are the values dicts of the two calls
-        retry_values = db.updates[0][0]
-        pending_values = db.updates[2][0]
-        for values in (retry_values, pending_values):
+        # Four UPDATE chains: (retry, pending) x (lease_until IS NULL, lease_until < now).
+        # Each chain logs (values, eq-args), a lease filter, and its or_ filter.
+        chains = [(u[0], u[1]) for u in db.updates if isinstance(u[0], dict)]
+        self.assertEqual([args for _, args in chains],
+                         [('state', 'retry'), ('state', 'retry'),
+                          ('state', 'pending'), ('state', 'pending')])
+        lease_filters = [u for u in db.updates if u[0] in ('is_', 'lt')]
+        self.assertEqual([f[0] for f in lease_filters], ['is_', 'lt', 'is_', 'lt'])
+        self.assertTrue(all(f[1][0] == 'lease_until' for f in lease_filters))
+        self.assertEqual(len([u for u in db.updates if u[0] == 'or_']), 4)
+        for values, _ in chains:
             self.assertEqual(values['state'], 'dead_letter')
             self.assertEqual(values['error_type'], 'exhausted:max_attempts')
             self.assertEqual(values['next_attempt_at'], pipeline.FUTURE_DUE)
+            self.assertIsNone(values['claim_token'])
+            self.assertIsNone(values['lease_owner'])
+            self.assertIsNone(values['lease_until'])
 
     def test_fresh_pending_rows_left_untouched(self):
         db = UpdateDB()

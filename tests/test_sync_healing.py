@@ -37,12 +37,18 @@ class HealingQuery:
         return self
 
     def lt(self, column, value):
+        if column == 'lease_until':
+            limit = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            self.rows = [r for r in self.rows if r.get('lease_until')
+                         and datetime.fromisoformat(r['lease_until']) < limit]
         return self
 
     def neq(self, *args):
         return self
 
-    def is_(self, *args):
+    def is_(self, column, value):
+        if value is None:
+            self.rows = [r for r in self.rows if r.get(column) is None]
         return self
 
     def or_(self, expression):
@@ -103,29 +109,6 @@ class HealingDB:
     def table(self, name):
         return HealingQuery(list(self.rows))
 
-    def rpc(self, func, params):
-        if func == 'claim_telegram_inbox':
-            now = datetime.now(timezone.utc).isoformat()
-            p_limit = int(params.get('p_limit', 15))
-            p_retry_limit = int(params.get('p_retry_limit', 5))
-            eligible = []
-            for r in self.rows:
-                if r.get('state') not in ('pending', 'retry'):
-                    continue
-                if r.get('next_attempt_at', '') > now:
-                    continue
-                if int(r.get('attempts', 0)) >= 8:
-                    continue
-                if str(r.get('error_type') or '').startswith('review:'):
-                    continue
-                eligible.append(r)
-            eligible.sort(key=lambda r: r.get('observed_at', ''))
-            pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-            retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-            data = pending + retries
-            return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-        return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
-
 
 class DigestIsolationTest(unittest.TestCase):
     def test_split_digest_items_splits_on_dnairaq(self):
@@ -174,6 +157,28 @@ class TerminalRetryTest(unittest.TestCase):
         self.assertEqual(states['a:4']['state'], 'dead_letter')  # error_type like exhausted:%
         self.assertEqual(states['a:5']['state'], 'complete')  # complete rows untouched
 
+    def test_cleanup_skips_live_lease_and_reclaims_expired_lease(self):
+        now = datetime.now(timezone.utc)
+        rows = [
+            {'message_key': 'b:1', 'state': 'retry', 'attempts': 8, 'error_type': None,
+             'claim_token': 'live', 'lease_owner': 'w1',
+             'lease_until': (now + timedelta(minutes=4)).isoformat()},
+            {'message_key': 'b:2', 'state': 'pending', 'attempts': 8, 'error_type': None,
+             'claim_token': 'stale', 'lease_owner': 'w0',
+             'lease_until': (now - timedelta(minutes=1)).isoformat()},
+            {'message_key': 'b:3', 'state': 'retry', 'attempts': 9, 'error_type': None,
+             'claim_token': None, 'lease_owner': None, 'lease_until': None},
+        ]
+        db = HealingDB(rows)
+        pipeline.cleanup_stuck_retries(db)
+        states = {r['message_key']: r for r in db.rows}
+        self.assertEqual(states['b:1']['state'], 'retry')         # live lease untouched
+        self.assertEqual(states['b:1']['claim_token'], 'live')
+        self.assertEqual(states['b:2']['state'], 'dead_letter')   # abandoned claim reclaimed
+        self.assertIsNone(states['b:2']['claim_token'])
+        self.assertIsNone(states['b:2']['lease_until'])
+        self.assertEqual(states['b:3']['state'], 'dead_letter')   # released row
+
 
 class NonJobFilteringTest(unittest.TestCase):
     def test_non_job_ad_is_not_ingested(self):
@@ -214,6 +219,26 @@ class ReconciliationTest(unittest.TestCase):
         a1 = [r for r in db.rows if r['message_key'] == 'a:1'][0]
         self.assertEqual(a1['state'], 'pending')
         self.assertEqual(a1['attempts'], 0)
+
+    def test_reconcile_skips_live_lease_and_requeues_expired_lease(self):
+        now = datetime.now(timezone.utc)
+        rows = [
+            {'message_key': 'c:1', 'state': 'complete', 'job_ids': ['job-missing'], 'attempts': 1,
+             'claim_token': 'live', 'lease_until': (now + timedelta(minutes=4)).isoformat()},
+            {'message_key': 'c:2', 'state': 'complete', 'job_ids': ['job-missing'], 'attempts': 1,
+             'claim_token': 'stale', 'lease_until': (now - timedelta(minutes=1)).isoformat()},
+        ]
+        db = HealingDB(rows)
+        original_table = db.table
+        db.table = lambda name: (HealingQuery([]) if name == 'job_offers' else original_table(name))
+        requeued = asyncio.run(pipeline.reconcile_missing_jobs(db))
+        self.assertEqual(requeued, ['c:2'])
+        states = {r['message_key']: r for r in db.rows}
+        self.assertEqual(states['c:1']['state'], 'complete')
+        self.assertEqual(states['c:1']['claim_token'], 'live')
+        self.assertEqual(states['c:2']['state'], 'pending')
+        self.assertIsNone(states['c:2']['claim_token'])
+        self.assertIsNone(states['c:2']['lease_until'])
 
 
 class AgencyDistributorFilterTest(unittest.TestCase):

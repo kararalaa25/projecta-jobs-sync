@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import telegram_pipeline as pipeline
 import telegram_scraper as scraper
@@ -11,9 +12,16 @@ import telegram_sync as sync
 
 def queued_row(age_minutes, id):
     posted = datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
-    return {'message_key': f'key-{id}', 'observed_at': posted.isoformat(),
-            'state': 'pending', 'attempts': 0,
-            'next_attempt_at': posted.isoformat()}
+    return {
+        'message_key': f'key-{id}',
+        'observed_at': posted.isoformat(),
+        'state': 'pending',
+        'attempts': 0,
+        'error_type': None,
+        'next_attempt_at': posted.isoformat(),
+        'job_ids': [],
+        'claim_token': None,
+    }
 
 
 class BatchTriggerTest(unittest.TestCase):
@@ -92,9 +100,6 @@ class BatchMappingTest(unittest.TestCase):
             def or_(self, *args):
                 return self
 
-            def is_(self, *args):
-                return self
-
             def order(self, *args, **kwargs):
                 return self
 
@@ -111,28 +116,15 @@ class BatchMappingTest(unittest.TestCase):
             def table(self, name):
                 return Query(self.rows)
 
-            def rpc(self, func, params):
-                if func == 'claim_telegram_inbox':
-                    now = datetime.now(timezone.utc).isoformat()
-                    p_limit = int(params.get('p_limit', 15))
-                    p_retry_limit = int(params.get('p_retry_limit', 5))
-                    eligible = []
+            def rpc(self, name, params):
+                if name == 'claim_telegram_inbox':
+                    token = str(uuid4())
                     for r in self.rows:
-                        if r.get('state') not in ('pending', 'retry'):
-                            continue
-                        if r.get('next_attempt_at', '') > now:
-                            continue
-                        if int(r.get('attempts', 0)) >= 8:
-                            continue
-                        if str(r.get('error_type') or '').startswith('review:'):
-                            continue
-                        eligible.append(r)
-                    eligible.sort(key=lambda r: r.get('observed_at', ''))
-                    pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-                    retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-                    data = pending + retries
-                    return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-                return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+                        r['claim_token'] = token
+                        r['lease_owner'] = params.get('p_owner')
+                        r['lease_until'] = 'far future'
+                    return SimpleNamespace(data=list(self.rows), execute=lambda: SimpleNamespace(data=list(self.rows)))
+                return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
 
         async def run():
             with patch.object(scraper, 'parse_jobs_batch', new=AsyncMock()) as parse:
@@ -173,6 +165,7 @@ class LimitRegressionTest(unittest.TestCase):
             'error_type': None,
             'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
             'job_ids': [],
+            'claim_token': None,
         }
 
     class _Query:
@@ -205,9 +198,6 @@ class LimitRegressionTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
-        def is_(self, *args):
-            return self
-
         def order(self, *args, **kwargs):
             return self
 
@@ -225,28 +215,32 @@ class LimitRegressionTest(unittest.TestCase):
         def table(self, name):
             return LimitRegressionTest._Query(list(self.rows))
 
-        def rpc(self, func, params):
-            if func == 'claim_telegram_inbox':
-                now = datetime.now(timezone.utc).isoformat()
-                p_limit = int(params.get('p_limit', 15))
-                p_retry_limit = int(params.get('p_retry_limit', 5))
-                eligible = []
-                for r in self.rows:
-                    if r.get('state') not in ('pending', 'retry'):
-                        continue
-                    if r.get('next_attempt_at', '') > now:
-                        continue
-                    if int(r.get('attempts', 0)) >= 8:
-                        continue
-                    if str(r.get('error_type') or '').startswith('review:'):
-                        continue
-                    eligible.append(r)
-                eligible.sort(key=lambda r: r.get('observed_at', ''))
-                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-                data = pending + retries
-                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+        def rpc(self, name, params):
+            """Fake Supabase RPC. Handles claim_telegram_inbox for drain_inbox."""
+            if name == 'claim_telegram_inbox':
+                owner = params.get('p_owner')
+                limit = params.get('p_limit', 15)
+                retry_limit = params.get('p_retry_limit', 5)
+                # Select eligible rows: pending first, then retries, bounded by caps
+                eligible = [
+                    r for r in self.rows
+                    if r.get('state') in ('pending', 'retry')
+                    and int(r.get('attempts', 0) or 0) < 8
+                    and not str(r.get('error_type') or '').startswith('review:%')
+                ]
+                eligible.sort(key=lambda r: str(r.get('observed_at') or ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:retry_limit]
+                claimed = pending + retries
+                token = str(uuid4())
+                for r in claimed:
+                    r['claim_token'] = token
+                    r['lease_owner'] = owner
+                    r['lease_until'] = 'far future'
+                return SimpleNamespace(data=claimed, execute=lambda: SimpleNamespace(data=claimed))
+            # commit_telegram_jobs / commit_telegram_jobs_initial_status are
+            # mocked via process_receipt in these tests.
+            return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
 
     def _run(self, limit):
         rows = [self._old_row(i) for i in range(20)]
@@ -318,6 +312,7 @@ class BacklogDrainTest(unittest.TestCase):
                 'error_type': None,
                 'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
                 'job_ids': [],
+                'claim_token': None,
             })
         return rows
 
@@ -349,9 +344,6 @@ class BacklogDrainTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
-        def is_(self, *args):
-            return self
-
         def order(self, *args, **kwargs):
             return self
 
@@ -369,28 +361,28 @@ class BacklogDrainTest(unittest.TestCase):
         def table(self, name):
             return BacklogDrainTest._Query(list(self.rows))
 
-        def rpc(self, func, params):
-            if func == 'claim_telegram_inbox':
-                now = datetime.now(timezone.utc).isoformat()
-                p_limit = int(params.get('p_limit', 15))
-                p_retry_limit = int(params.get('p_retry_limit', 5))
-                eligible = []
-                for r in self.rows:
-                    if r.get('state') not in ('pending', 'retry'):
-                        continue
-                    if r.get('next_attempt_at', '') > now:
-                        continue
-                    if int(r.get('attempts', 0)) >= 8:
-                        continue
-                    if str(r.get('error_type') or '').startswith('review:'):
-                        continue
-                    eligible.append(r)
-                eligible.sort(key=lambda r: r.get('observed_at', ''))
-                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-                data = pending + retries
-                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+        def rpc(self, name, params):
+            if name == 'claim_telegram_inbox':
+                owner = params.get('p_owner')
+                limit = params.get('p_limit', 15)
+                retry_limit = params.get('p_retry_limit', 5)
+                eligible = [
+                    r for r in self.rows
+                    if r.get('state') in ('pending', 'retry')
+                    and int(r.get('attempts', 0) or 0) < 8
+                    and not str(r.get('error_type') or '').startswith('review:%')
+                ]
+                eligible.sort(key=lambda r: str(r.get('observed_at') or ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:retry_limit]
+                claimed = pending + retries
+                token = str(uuid4())
+                for r in claimed:
+                    r['claim_token'] = token
+                    r['lease_owner'] = owner
+                    r['lease_until'] = 'far future'
+                return SimpleNamespace(data=claimed, execute=lambda: SimpleNamespace(data=claimed))
+            return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
 
     def test_drains_pending_backlog_with_zero_new_posts(self):
         rows = self._old_rows(15)
@@ -440,6 +432,7 @@ class DrainBacklogTest(unittest.TestCase):
                 'error_type': None,
                 'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
                 'job_ids': [],
+                'claim_token': None,
             })
         return rows
 
@@ -476,9 +469,6 @@ class DrainBacklogTest(unittest.TestCase):
                              if not str(r.get('error_type') or '').startswith('review:')]
             return self
 
-        def is_(self, *args):
-            return self
-
         def order(self, *args, **kwargs):
             return self
 
@@ -502,28 +492,28 @@ class DrainBacklogTest(unittest.TestCase):
                 return DrainBacklogTest._Query([self.control_row], name)
             return DrainBacklogTest._Query(self.rows, name)
 
-        def rpc(self, func, params):
-            if func == 'claim_telegram_inbox':
-                now = datetime.now(timezone.utc).isoformat()
-                p_limit = int(params.get('p_limit', 15))
-                p_retry_limit = int(params.get('p_retry_limit', 5))
-                eligible = []
-                for r in self.rows:
-                    if r.get('state') not in ('pending', 'retry'):
-                        continue
-                    if r.get('next_attempt_at', '') > now:
-                        continue
-                    if int(r.get('attempts', 0)) >= 8:
-                        continue
-                    if str(r.get('error_type') or '').startswith('review:'):
-                        continue
-                    eligible.append(r)
-                eligible.sort(key=lambda r: r.get('observed_at', ''))
-                pending = [r for r in eligible if r.get('state') == 'pending'][:p_limit]
-                retries = [r for r in eligible if r.get('state') == 'retry'][:p_retry_limit]
-                data = pending + retries
-                return SimpleNamespace(data=data, execute=lambda: SimpleNamespace(data=data))
-            return SimpleNamespace(data=self.rows, execute=lambda: SimpleNamespace(data=self.rows))
+        def rpc(self, name, params):
+            if name == 'claim_telegram_inbox':
+                owner = params.get('p_owner')
+                limit = params.get('p_limit', 15)
+                retry_limit = params.get('p_retry_limit', 5)
+                eligible = [
+                    r for r in self.rows
+                    if r.get('state') in ('pending', 'retry')
+                    and int(r.get('attempts', 0) or 0) < 8
+                    and not str(r.get('error_type') or '').startswith('review:%')
+                ]
+                eligible.sort(key=lambda r: str(r.get('observed_at') or ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:retry_limit]
+                claimed = pending + retries
+                token = str(uuid4())
+                for r in claimed:
+                    r['claim_token'] = token
+                    r['lease_owner'] = owner
+                    r['lease_until'] = 'far future'
+                return SimpleNamespace(data=claimed, execute=lambda: SimpleNamespace(data=claimed))
+            return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
 
     def test_drain_backlog_processes_pending_without_lease(self):
         rows = self._old_rows(15)
@@ -546,6 +536,257 @@ class DrainBacklogTest(unittest.TestCase):
         self.assertEqual(result['processed'], 15)
         self.assertEqual(result['batched'], 15)
         self.assertEqual(len(parse.call_args[0][1]), 15)
+
+
+class ClaimProtectionTest(unittest.TestCase):
+    """Claim-token concurrency protection for the ingestion pipeline."""
+
+    def _make_row(self, index, state='pending', attempts=0, claim_token=None):
+        now = datetime.now(timezone.utc)
+        return {
+            'message_key': f'chan:{index}',
+            'channel': 'chan',
+            'message_id': index,
+            'chat_id': -10000000000 + index,
+            'raw_text': f'مطلوب صيدلي في بغداد {index}',
+            'posted_at': now.isoformat(),
+            'observed_at': now.isoformat(),
+            'source_hash': f'hash-{index}',
+            'state': state,
+            'attempts': attempts,
+            'error_type': None,
+            'next_attempt_at': (now - timedelta(minutes=1)).isoformat(),
+            'job_ids': [],
+            'claim_token': claim_token,
+        }
+
+    class _ClaimTrackingDB:
+        """Fake DB that records all updates for claim-token gating assertions."""
+
+        def __init__(self, rows):
+            self.rows = {r['message_key']: dict(r) for r in rows}
+            self.updates = []
+            self.rpc_calls = []
+
+        def table(self, name):
+            return self._Query(self)
+
+        class _Query:
+            def __init__(self, db):
+                self.db = db
+                self._update_values = None
+                self._filtered = list(db.rows.values())
+
+            def select(self, *args):
+                return self
+
+            def in_(self, column, values):
+                self._filtered = [r for r in self._filtered
+                                  if r.get(column) in values]
+                return self
+
+            def is_(self, column, value):
+                if column == 'claim_token' and value is None:
+                    self._filtered = [r for r in self._filtered
+                                      if r.get(column) is None]
+                return self
+
+            def eq(self, column, value):
+                if self._update_values is not None:
+                    # This is an update chain: apply to matching rows
+                    self._filtered = [r for r in self._filtered
+                                      if r.get(column) == value]
+                else:
+                    # This is a select chain
+                    self._filtered = [r for r in self._filtered
+                                      if r.get(column) == value]
+                return self
+
+            def neq(self, *args):
+                return self
+
+            def or_(self, *args):
+                return self
+
+            def order(self, *args, **kwargs):
+                return self
+
+            def limit(self, count):
+                self._filtered = self._filtered[:int(count)]
+                return self
+
+            def execute(self):
+                if self._update_values is not None:
+                    data = list(self._filtered)
+                    for r in data:
+                        r.update(self._update_values)
+                    self._filtered = None
+                    self._update_values = None
+                    return SimpleNamespace(data=data)
+                return SimpleNamespace(data=list(self._filtered))
+
+            def update(self, values):
+                self._update_values = dict(values)
+                self._filtered = list(self.db.rows.values())
+                return self
+
+        def rpc(self, name, params):
+            self.rpc_calls.append((name, params))
+            if name == 'claim_telegram_inbox':
+                owner = params.get('p_owner')
+                limit = params.get('p_limit', 15)
+                retry_limit = params.get('p_retry_limit', 5)
+                eligible = [
+                    r for r in self.rows.values()
+                    if r.get('state') in ('pending', 'retry')
+                    and int(r.get('attempts', 0) or 0) < 8
+                    and not str(r.get('error_type') or '').startswith('review:%')
+                    and r.get('claim_token') is None
+                ]
+                eligible.sort(key=lambda r: str(r.get('observed_at') or ''))
+                pending = [r for r in eligible if r.get('state') == 'pending'][:limit]
+                retries = [r for r in eligible if r.get('state') == 'retry'][:retry_limit]
+                claimed = pending + retries
+                token = str(uuid4())
+                for r in claimed:
+                    r['claim_token'] = token
+                    r['lease_owner'] = owner
+                    r['lease_until'] = 'far future'
+                return SimpleNamespace(data=claimed, execute=lambda: SimpleNamespace(data=claimed))
+            return SimpleNamespace(data=[{'outcome': 'complete'}], execute=lambda: SimpleNamespace(data=[{'outcome': 'complete'}]))
+
+    def test_successful_atomic_claiming(self):
+        """Claimed rows receive a claim_token and lease fields."""
+        rows = [self._make_row(i) for i in range(5)]
+        db = self._ClaimTrackingDB(rows)
+
+        async def run():
+            return await pipeline.claim_inbox(db, 'worker-1', 5, 5, 300)
+
+        claimed = asyncio.run(run())
+        self.assertEqual(len(claimed), 5)
+        for row in claimed:
+            self.assertIsNotNone(row['claim_token'])
+            self.assertEqual(row['lease_owner'], 'worker-1')
+
+    def test_pending_and_retry_limits(self):
+        """Pending capped at p_limit, retries capped at p_retry_limit."""
+        rows = ([self._make_row(i, state='pending') for i in range(20)]
+                + [self._make_row(i + 100, state='retry') for i in range(10)])
+        db = self._ClaimTrackingDB(rows)
+
+        async def run():
+            return await pipeline.claim_inbox(db, 'worker-1', 15, 5, 300)
+
+        claimed = asyncio.run(run())
+        pending_count = sum(1 for r in claimed if r['state'] == 'pending')
+        retry_count = sum(1 for r in claimed if r['state'] == 'retry')
+        self.assertEqual(pending_count, 15)
+        self.assertEqual(retry_count, 5)
+
+    def test_claim_token_propagated_to_process_receipt(self):
+        """Each receipt passed to process_receipt carries its claim_token."""
+        rows = [self._make_row(i) for i in range(15)]
+        db = self._ClaimTrackingDB(rows)
+
+        seen_tokens = []
+
+        async def fake_process(gemini, db_, receipt, storage, **kwargs):
+            seen_tokens.append(receipt.get('claim_token'))
+            return {'outcome': 'complete', 'jobs': 0, 'retry': False, 'filtered': False}
+
+        async def run():
+            with patch.object(pipeline, 'process_receipt', new=fake_process), \
+                 patch.object(scraper, 'parse_jobs_batch',
+                              new=AsyncMock(return_value=({}, {}))) as _:
+                return await pipeline.drain_inbox(
+                    object(), db, 'native', limit=15, owner='worker-1')
+
+        asyncio.run(run())
+        self.assertEqual(len(seen_tokens), 15)
+        for tok in seen_tokens:
+            self.assertIsNotNone(tok)
+
+    def test_below_threshold_claims_released(self):
+        """Below-threshold drain releases all claims so others can claim."""
+        rows = [self._make_row(i) for i in range(3)]  # below BATCH_SIZE=15
+        db = self._ClaimTrackingDB(rows)
+
+        async def run():
+            with patch.object(scraper, 'parse_jobs_batch',
+                              new=AsyncMock(return_value=({}, {}))) as _:
+                return await pipeline.drain_inbox(
+                    object(), db, 'native', limit=15, owner='worker-1')
+
+        result = asyncio.run(run())
+        self.assertEqual(result['status'], 'below_threshold')
+        # All claims should be released (claim_token cleared)
+        for r in db.rows.values():
+            self.assertIsNone(r.get('claim_token'))
+
+    def test_stale_worker_cannot_record_failure(self):
+        """record_failed_receipt with wrong claim_token does not update."""
+        token_owner = str(uuid4())
+        token_stale = str(uuid4())
+        row = self._make_row(0, claim_token=token_owner)
+        db = self._ClaimTrackingDB([row])
+
+        async def run():
+            return await pipeline.record_failed_receipt(
+                db, row, ValueError('boom'), claim_token=token_stale)
+
+        result = asyncio.run(run())
+        # The stale token doesn't match, so the update should not modify the row
+        stored = db.rows[row['message_key']]
+        self.assertEqual(stored.get('attempts'), 0)
+        self.assertEqual(stored.get('claim_token'), token_owner)
+
+    def test_stale_worker_cannot_hold_receipt(self):
+        """hold_receipt with wrong claim_token does not move to retry."""
+        token_owner = str(uuid4())
+        token_stale = str(uuid4())
+        row = self._make_row(0, claim_token=token_owner)
+        db = self._ClaimTrackingDB([row])
+
+        result = pipeline.hold_receipt(db, row, 'test_reason', claim_token=token_stale)
+        # hold_receipt returns None when the update doesn't match (claim_token gates it)
+        self.assertIsNone(result)
+        stored = db.rows[row['message_key']]
+        self.assertEqual(stored.get('state'), 'pending')
+
+    def test_valid_token_allows_failure_update(self):
+        """record_failed_receipt with valid claim_token updates attempts and releases claim."""
+        token = str(uuid4())
+        row = self._make_row(0, claim_token=token)
+        db = self._ClaimTrackingDB([row])
+
+        async def run():
+            return await pipeline.record_failed_receipt(
+                db, row, ValueError('boom'), claim_token=token)
+
+        asyncio.run(run())
+        stored = db.rows[row['message_key']]
+        self.assertEqual(stored.get('attempts'), 1)
+        self.assertIsNone(stored.get('claim_token'))
+
+    def test_valid_token_allows_hold(self):
+        """hold_receipt with valid claim_token moves to retry and releases claim."""
+        token = str(uuid4())
+        row = self._make_row(0, claim_token=token)
+        db = self._ClaimTrackingDB([row])
+
+        result = pipeline.hold_receipt(db, row, 'test_reason', claim_token=token)
+        self.assertIsNotNone(result)
+        stored = db.rows[row['message_key']]
+        self.assertEqual(stored.get('state'), 'retry')
+        self.assertIsNone(stored.get('claim_token'))
+
+    def test_batch_due_threshold_unchanged(self):
+        """Existing batch threshold (15 count or 2h age) still works."""
+        rows_8 = [self._make_row(i) for i in range(8)]
+        rows_15 = [self._make_row(i) for i in range(15)]
+        self.assertFalse(pipeline.batch_due(rows_8)[0])
+        self.assertTrue(pipeline.batch_due(rows_15)[0])
 
 
 if __name__ == "__main__":
