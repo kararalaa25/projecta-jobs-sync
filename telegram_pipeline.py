@@ -423,9 +423,11 @@ async def record_failed_receipt(db, receipt, exc, claim_token: str | None = None
 
         values = {
             'error_type': value, 'error_message': error_message,
-            'attempts': attempts, 'next_attempt_at': due, 'updated_at': now,
+            'next_attempt_at': due, 'updated_at': now,
         }
         if release_claim:
+            # Without a release the commit RPC follows and counts this attempt.
+            values['attempts'] = attempts
             # Release the claim on terminal failure: the receipt stays pending with
             # a future next_attempt_at, so another worker can claim it when due.
             values.update({'lease_owner': None, 'lease_until': None, 'claim_token': None})

@@ -423,7 +423,8 @@ when every entry is a vacancy, "mixed" when dispositions differ, and
 "marketplace_item" or "ignore" when no entry is a vacancy. For mixed posts set
 needs_review=true and include "mixed_content" in review_reasons. Never discard a
 grounded vacancy because the same post also sells equipment, rents a clinic,
-advertises a course, or contains a job seeker.
+advertises a course, or contains a job seeker. Recruiting commercial agents,
+distributors, resellers or franchisees is not a vacancy: use "ignore".
 Understand Iraqi Arabic and mixed Arabic-English wording (مطلوب, نبحث عن,
 دكتورة/طبيبة, صيدلي/صيدلاني, فني مختبر, مندوب طبي, Arabic-Indic digits).
 If a grounded vacancy has no canonical role, leave role_category null and add
@@ -530,6 +531,7 @@ INTAKE_ARABIC_KEYWORDS = tuple(closure_normalize(word) for word in (
     "صيدلي", "صيدليه", "صيدلاني", "مندوب", "مندوب طبي", "ممرض", "ممرضة", "تمريض",
     "فني", "مختبر", "معمل", "استقبال", "سكرتارية", "اغلق", "اغلاق", "مغلق",
     "تم التوظيف", "الغاء الاعلان", "الغي الاعلان",
+    "اطباء", "حاجته", "حاجتها", "بحاجة", "محتاج مساعد",
 ))
 INTAKE_ENGLISH_RE = re.compile(
     r"\b(?:hiring|jobs?|vacanc(?:y|ies)|dentist(?:ry)?|dental|doctor|physician|"
@@ -572,6 +574,13 @@ def hiring_marker_present(text: str) -> bool:
     return _contains_any(closure_normalize(text), HIRING_MARKERS)
 
 
+SOLICITS_AGENTS_RE = re.compile(r"(?:مطلوب|نحتاج|نبحث عن|كن)\s+(?:وكلاء|وكيل|موزعين|موزع)")
+
+EMPLOYER_MARKERS = tuple(closure_normalize(word) for word in (
+    "مندوب", "حاجته", "حاجتها", "فرصة عمل", "فرص عمل", "راتب",
+))
+
+
 def is_agency_or_distributor(text: str) -> bool:
     """True for commercial agency/distributor/reseller recruitment, not employment.
 
@@ -580,9 +589,12 @@ def is_agency_or_distributor(text: str) -> bool:
     channel-partner solicitation, never a medical vacancy. They must be filtered
     as non-jobs instead of being sent to the extraction provider.
     """
-    if not text:
+    if not text or not AGENCY_DISTRIBUTOR_RE.search(text):
         return False
-    return bool(AGENCY_DISTRIBUTOR_RE.search(text))
+    if SOLICITS_AGENTS_RE.search(text):
+        return True
+    # Hiring bureaus call themselves "وكيل" (agent) of the brands they carry.
+    return not _contains_any(closure_normalize(text), EMPLOYER_MARKERS)
 
 
 SHARED_ALL_MARKER = re.compile(r"لجميع|لكل|جميع|لكافه|كافه|\ball\b", re.I)
@@ -695,17 +707,37 @@ def resolve_classification(parsed: ParsedPost, text: str) -> None:
             add_review_reason(parsed, "unknown_specialty")
 
 
+# Whitespace and invisible characters models routinely drop when quoting a post.
+IGNORABLE_RE = re.compile(r'[\s\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufe0f\ufeff]')
+
+
+def original_excerpt(excerpt: str, text: str) -> str | None:
+    """The exact slice of text the excerpt quotes, ignoring spacing; None if invented."""
+    if excerpt in text:
+        return excerpt
+    kept = [i for i, char in enumerate(text) if not IGNORABLE_RE.match(char)]
+    needle = IGNORABLE_RE.sub('', excerpt)
+    start = ''.join(text[i] for i in kept).find(needle) if needle else -1
+    return text[kept[start]:kept[start + len(needle) - 1] + 1] if start >= 0 else None
+
+
 def _validate_parsed_post(result: ParsedPost, text: str) -> ParsedPost:
     """Ground one provider result; keep valid entries and flag the rest for review."""
     # Hallucinated excerpts must never be persisted, but must not drop peers.
-    grounded = [job for job in result.jobs if job.source_text and job.source_text in text]
+    grounded = []
+    for job in result.jobs:
+        excerpt = original_excerpt(job.source_text, text) if job.source_text else None
+        if excerpt:
+            job.source_text = excerpt
+            grounded.append(job)
     if len(grounded) != len(result.jobs):
         add_review_reason(result, 'ungrounded_excerpt')
     result.jobs = grounded
     contexts = []
     for context in result.shared_context:
-        start = text.find(context)
-        if not context or start < 0:
+        context = original_excerpt(context, text) if context else None
+        start = text.find(context) if context else -1
+        if start < 0:
             add_review_reason(result, 'ungrounded_shared_context')
             continue
         # Shared context must be outside every individual offer's excerpt.

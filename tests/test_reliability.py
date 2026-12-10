@@ -224,7 +224,7 @@ class RetryCapTest(unittest.TestCase):
         values = db.updates[0][0]
         for key in ('claim_token', 'lease_owner', 'lease_until'):
             self.assertNotIn(key, values)
-        self.assertEqual(values['attempts'], 1)
+        self.assertNotIn('attempts', values)  # the commit RPC counts it
         eq_args = [u[1] for u in db.updates if isinstance(u[0], dict)]
         self.assertIn(('claim_token', 'tok-1'), eq_args)  # still token-gated
 
