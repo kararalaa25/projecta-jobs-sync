@@ -61,6 +61,7 @@ class GroqBatchFallbackTest(unittest.TestCase):
         result, commits, groq = self.run_receipt(parsed)
         if commits[0]['records']:
             self.assertEqual(commits[0]['initial_status'], 'pending')
+        self.assertFalse(commits[0]['retry'])                     # AI answered; a person decides
 
     def test_groq_failure_falls_back_to_local_parser(self):
         result, commits, groq = self.run_receipt(None)

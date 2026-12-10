@@ -133,7 +133,8 @@ class B_EndToEndDrain(unittest.TestCase):
         state = rows(self.db)
         published = jobs(self.db)
         self.assertEqual(len(state), 14)
-        self.assertTrue(all(r['state'] == 'complete' for r in state.values()), Counter(r['state'] for r in state.values()))
+        # AI-down offers stay queued; the non-job and the duplicate are done.
+        self.assertEqual(Counter(r['state'] for r in state.values()), {'retry': 12, 'complete': 2})
         self.assertTrue(all(r['claim_token'] is None and r['lease_owner'] is None and r['lease_until'] is None
                             for r in state.values()))
         # Every published job is referenced by exactly one receipt, and vice versa.
@@ -201,12 +202,12 @@ class C_ConcurrentDrains(unittest.TestCase):
             res_a, res_b = asyncio.run(both())
             # Drain whatever the two concurrent runs deferred.
             asyncio.run(drain_until_idle(db, 'worker-C'))
-        completes = Counter(k for k, outcome, _ in commits if outcome == 'complete')
+        completes = Counter(k for k, outcome, _ in commits if outcome == 'retry')
         self.assertTrue(completes, 'no commits happened')
         self.assertEqual(max(completes.values()), 1, completes.most_common(3))
         state = rows(db)
         self.assertEqual(len(state), 30)
-        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()),
+        self.assertTrue(all(r['state'] == 'retry' and r['claim_token'] is None for r in state.values()),
                         Counter(r['state'] for r in state.values()))
         published = jobs(db)
         referenced = [j for r in state.values() for j in r['job_ids']]
@@ -232,7 +233,7 @@ class D_StaleWorker(unittest.TestCase):
 
     def test_new_owner_completed_it(self):
         r = list(self.after_b[0].values())[0]
-        self.assertEqual(r['state'], 'complete')
+        self.assertEqual(r['state'], 'retry')
         self.assertTrue(r['job_ids'])
 
     def test_stale_commit_is_claim_lost_and_changes_nothing(self):
@@ -267,7 +268,7 @@ class E_ReplayAfterLostResponse(unittest.TestCase):
         snapshot = (rows(db), sorted(j['id'] for j in jobs(db)))
         second = asyncio.run(pipeline.process_receipt(None, db, receipt, 'native', batch_failure='TimeoutError',
                                                       claim_token=receipt['claim_token']))
-        self.assertEqual(pipeline.rpc_outcome(first['outcome']), 'complete')
+        self.assertEqual(pipeline.rpc_outcome(first['outcome']), 'retry')
         self.assertGreater(first['jobs'], 0)
         self.assertEqual(pipeline.rpc_outcome(second['outcome']), 'claim_lost')
         self.assertEqual(second['jobs'], 0)
@@ -302,6 +303,7 @@ class F_CleanupReconcileRealRows(unittest.TestCase):
         with AI_DOWN:
             asyncio.run(drain_until_idle(db, 'w'))
         k = lambda i: scraper.message_key(-1001, 'chan_a', i)
+        db.run("update public.telegram_ingestion_messages set state='complete'; select 1")
         # Jobs of 1 and 2 disappear (e.g. admin deleted them); 2 is under a live lease.
         db.run("""
           delete from public.job_offers where id in (select unnest(job_ids) from public.telegram_ingestion_messages where message_key in (%s, %s));
@@ -346,7 +348,7 @@ class H_ExceptionFallbackKeepsClaim(unittest.TestCase):
 
     def assert_published_and_released(self, db, key):
         r = rows(db)[key]
-        self.assertEqual(r['state'], 'complete')
+        self.assertEqual(r['state'], 'retry')
         self.assertTrue(r['job_ids'])
         self.assertIsNone(r['claim_token'])
         self.assertIsNone(r['lease_owner'])
@@ -363,10 +365,10 @@ class H_ExceptionFallbackKeepsClaim(unittest.TestCase):
         broken = SimpleNamespace(jobs=None)  # makes job_records raise
         result = asyncio.run(pipeline.process_receipt(None, db, receipt, 'native', parsed=broken,
                                                       claim_token=receipt['claim_token']))
-        self.assertEqual(pipeline.rpc_outcome(result['outcome']), 'complete')
+        self.assertEqual(pipeline.rpc_outcome(result['outcome']), 'retry')
         self.assertGreater(result['jobs'], 0)
         r = self.assert_published_and_released(db, receipt['message_key'])
-        # The commit records the fallback reason; the receipt is complete, not retrying.
+        # The commit records the fallback reason; the receipt waits for an AI retry.
         self.assertTrue(str(r['error_type']).startswith('AttributeError:'), r['error_type'])
 
     def test_drain_exception_still_publishes_fallback(self):
@@ -410,7 +412,7 @@ class I_MultiPassDrain(unittest.TestCase):
         state = rows(db)
         self.assertGreaterEqual(totals['passes'], 4)           # 50 receipts / 15 per pass
         self.assertEqual(totals['processed'], 50)
-        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()),
+        self.assertTrue(all(r['state'] == 'retry' and r['claim_token'] is None for r in state.values()),
                         Counter(r['state'] for r in state.values()))
         published = jobs(db)
         referenced = [j for r in state.values() for j in r['job_ids']]
@@ -436,10 +438,10 @@ class I_MultiPassDrain(unittest.TestCase):
         with AI_DOWN, patch.object(pipeline, 'commit_jobs', new=spy):
             a, b = asyncio.run(both())
             asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='C'))
-        completes = Counter(k for k, o in commits if o == 'complete')
+        completes = Counter(k for k, o in commits if o == 'retry')
         self.assertEqual(max(completes.values()), 1)
         state = rows(db)
-        self.assertTrue(all(r['state'] == 'complete' and r['claim_token'] is None for r in state.values()))
+        self.assertTrue(all(r['state'] == 'retry' and r['claim_token'] is None for r in state.values()))
         self.assertEqual(len(completes), 60)
         published = jobs(db)
         self.assertEqual(len(published), len({j['id'] for j in published}))
@@ -565,9 +567,33 @@ class L_GroqBatchFallback(unittest.TestCase):
         self.assertLessEqual(len(calls), 3)               # breaker stops calls (3 may be in flight)
         self.assertEqual(totals['groq'], 0)
         state = rows(db)
-        self.assertTrue(all(r['state'] == 'complete' for r in state.values()))
+        self.assertTrue(all(r['state'] == 'retry' for r in state.values()))
         self.assertEqual({j['status'] for j in jobs(db)}, {'pending'})
 
+
+class M_PendingFallbackPublishesWhenAIReturns(unittest.TestCase):
+    """The backlog bug: an AI outage must not leave offers pending for ever."""
+
+    def test_retry_with_working_ai_promotes_pending_to_active(self):
+        db = fresh_db('e2e_m')
+        psql('e2e_m', open(os.path.join(HERE, 'live_commit_rpcs.sql')).read())
+        enqueue(db, [post(i, job_text(i)) for i in range(1, 4)], 'chan_a', -1001)
+        with AI_DOWN:
+            asyncio.run(drain_until_idle(db, 'w'))
+        self.assertEqual({j['status'] for j in jobs(db)}, {'pending'})
+        db.run("update public.telegram_ingestion_messages set next_attempt_at = now() - interval '1 second'; select 1")
+
+        async def ai_extract(client, texts):
+            out = {}
+            for i, text in enumerate(texts):
+                out[i] = pipeline.fallback_post(text)
+                out[i].needs_review, out[i].review_reasons, out[i].classification = False, [], None
+            return out, {}
+
+        with patch.object(scraper, 'parse_jobs_batch', new=AsyncMock(side_effect=ai_extract)):
+            asyncio.run(pipeline.drain_inbox_passes(object(), db, 'native', owner='w2'))
+        self.assertEqual({j['status'] for j in jobs(db)}, {'active'})
+        self.assertEqual({r['state'] for r in rows(db).values()}, {'complete'})
 
 if __name__ == '__main__':
     unittest.main()

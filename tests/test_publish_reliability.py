@@ -150,11 +150,11 @@ class DuplicateTest(unittest.TestCase):
         self.assertEqual(len(parse.call_args[0][1]), 1)
         duplicate_commits = [c for c in commits if str(c[3]).startswith('duplicate:')]
         self.assertEqual([c[0] for c in duplicate_commits], ['chan-b:4'])
-        self.assertFalse(any(c[2] for c in commits))
+        self.assertFalse(any(c[2] for c in duplicate_commits))
 
 
 class PublishTest(unittest.TestCase):
-    def test_fallback_extraction_commits_complete_not_retry(self):
+    def test_fallback_extraction_publishes_rows_and_stays_queued_for_ai(self):
         receipt = row('chan-a:9', age_minutes=130)
         commits = []
 
@@ -167,7 +167,7 @@ class PublishTest(unittest.TestCase):
                 None, FakeDB([receipt]), receipt, 'native', batch_failure='ClientError[404]'))
         self.assertTrue(result['retry'])
         self.assertGreater(len(commits[0][0]), 0)
-        self.assertFalse(commits[0][1])
+        self.assertTrue(commits[0][1])
         self.assertEqual(result['outcome'], 'complete')
 
     def test_gemini_timeout_still_publishes_in_same_run(self):
@@ -187,7 +187,7 @@ class PublishTest(unittest.TestCase):
         result = asyncio.run(run())
         self.assertGreaterEqual(result['jobs'], 1)
         self.assertTrue(commits)
-        self.assertFalse(any(c[1] for c in commits))
+        self.assertTrue(all(c[1] for c in commits))
 
     def test_non_publishing_outcomes_count_zero_jobs(self):
         receipt = row('chan-a:9', age_minutes=130)

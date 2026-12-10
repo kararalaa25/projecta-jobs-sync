@@ -102,8 +102,12 @@ def find_duplicates(candidates, prior_rows, now=None):
                 if value:
                     seen.setdefault(value, []).append((row['message_key'], text))
 
+    # A receipt waiting for an AI retry already has its jobs, so it counts as an
+    # original; one discarded as a duplicate never does.
     index([row for row in prior_rows
-           if row.get('state') == 'complete' and row.get('message_key') not in keys])
+           if (row.get('state') == 'complete' or (row.get('state') == 'retry' and row.get('job_ids')))
+           and not str(row.get('error_type') or '').startswith('duplicate:')
+           and row.get('message_key') not in keys])
     duplicates = {}
     for row in sorted(candidates, key=lambda item: str(item.get('observed_at') or '')):
         hashes, text = signatures(row)
@@ -117,7 +121,9 @@ def find_duplicates(candidates, prior_rows, now=None):
                     break
             if original:
                 break
-        if original:
+        # Never discard a receipt that already has jobs: its empty commit would
+        # remove them.
+        if original and not row.get('job_ids'):
             duplicates[row['message_key']] = f'duplicate:of:{original}'
             continue
         for value in hashes:
@@ -777,6 +783,10 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     if (prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold'
             and await asyncio.to_thread(prior_jobs_public, db, receipt)):
         return held('nonoffer_reclassification')
+    # AI failed: keep the receipt in the retry queue so a later AI pass can
+    # publish it. A retry commit does not rewrite existing rows, so a post with
+    # rows that is 'pending' again (edited or deleted rows) commits now instead.
+    retry_ai = bool(fallback and error) and (not prior_ids or receipt.get('state') == 'retry')
     if not records:
         # Non-job / agency / distributor solicitations and posts with no
         # grounded offering are filtered out cleanly: they publish nothing and
@@ -790,8 +800,9 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             # Genuine review-held items go to a dedicated non-retrying state.
             set_stage('commit')
             reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
-            result = await retry_io(lambda:commit_jobs(db,receipt,[],False,reason,claim_token=claim_token))
-            return {'outcome':result,'jobs':0,'retry':False,'needs_review':True,
+            result = await retry_io(lambda:commit_jobs(db,receipt,[],retry_ai,
+                error if retry_ai else reason,claim_token=claim_token))
+            return {'outcome':result,'jobs':0,'retry':retry_ai,'needs_review':True,
                     'review_reasons':review_reasons,'filtered':False}
 
     for record in records:
@@ -799,9 +810,10 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
     needs_pending = any(r['initial_status'] != 'active' for r in records) or (fallback and not records)
     set_stage('commit')
     try:
-        # Publish in this run; uncertain records are inserted as pending, not retried.
-        result = await retry_io(lambda:commit_jobs(db,receipt,records,False,error,
-            initial_status='pending' if needs_pending else None, claim_token=claim_token))
+        # needs_review also takes the per-record RPC: only it can promote an earlier
+        # pending job when the clean re-extraction still carries a soft flag.
+        result = await retry_io(lambda:commit_jobs(db,receipt,records,retry_ai,error,
+            initial_status='pending' if needs_pending or needs_review else None, claim_token=claim_token))
     except Exception as exc:
         if needs_pending and pending_rpc_unavailable(exc):
             # Fail closed: the old RPC must never publish uncertain jobs as active.
@@ -917,8 +929,8 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
 
     # Skip cross-channel reposts before any provider call; the oldest wins.
     prior = await retry_io(lambda: db.table('telegram_ingestion_messages')
-        .select('message_key,raw_text,observed_at,channel')
-        .in_('state', ['complete']).order('observed_at', desc=True)
+        .select('message_key,raw_text,observed_at,channel,state,job_ids,error_type')
+        .in_('state', ['complete', 'retry']).order('observed_at', desc=True)
         .limit(DEDUP_SCAN_LIMIT).execute())
     duplicates = find_duplicates(candidates, prior.data, now_dt)
     active = [row for row in candidates if row['message_key'] not in duplicates]

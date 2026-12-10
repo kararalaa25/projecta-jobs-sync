@@ -177,15 +177,15 @@ class DeferPublishedWhenAIUnavailableTest(unittest.TestCase):
         result, commits = self.run_receipt(self.receipt(['11111111-1111-1111-1111-111111111111']),
                                            db=self.live('old-hash'))
         self.assertFalse(result.get('deferred_published', False))
-        self.assertTrue(all(not c['retry'] for c in commits))
+        self.assertTrue(commits and all(not c['retry'] for c in commits))
 
     def test_fallback_or_raw_groups_are_rewritten_as_before(self):
         for status in ('retry', 'unparsed'):
             with self.subTest(status=status):
-                result, commits = self.run_receipt(self.receipt(['11111111-1111-1111-1111-111111111111']),
-                                                   db=self.live('h', parsing_status=status))
+                receipt = {**self.receipt(['11111111-1111-1111-1111-111111111111']), 'state': 'retry'}
+                result, commits = self.run_receipt(receipt, db=self.live('h', parsing_status=status))
                 self.assertFalse(result.get('deferred_published', False))
-                self.assertTrue(all(not c['retry'] for c in commits))
+                self.assertTrue(commits and all(c['retry'] for c in commits))
 
     def test_deleted_group_still_republishes(self):
         result, commits = self.run_receipt(self.receipt(['11111111-1111-1111-1111-111111111111']),
@@ -196,9 +196,34 @@ class DeferPublishedWhenAIUnavailableTest(unittest.TestCase):
         result, commits = self.run_receipt(self.receipt([]))
         self.assertEqual(len(commits), 1)
         self.assertGreater(len(commits[0]['records']), 0)
-        self.assertFalse(commits[0]['retry'])
+        self.assertTrue(commits[0]['retry'])                  # AI gets another try
         self.assertEqual(commits[0]['initial_status'], 'pending')
         self.assertGreater(result['jobs'], 0)
+
+    def test_raw_rows_without_a_stored_hash_keep_retrying(self):
+        receipt = {**self.receipt(['11111111-1111-1111-1111-111111111111']), 'state': 'retry'}
+        result, commits = self.run_receipt(receipt, db=self.live(None, parsing_status='unparsed'))
+        self.assertTrue(commits[0]['retry'])
+
+    def test_retried_post_is_never_discarded_as_its_reposts_duplicate(self):
+        now = datetime.now(timezone.utc).isoformat()
+        text = self.receipt([])['raw_text']
+        base = {'raw_text': text, 'observed_at': now}
+        waiting = {**base, 'message_key': 'a:1', 'state': 'retry', 'job_ids': ['x']}
+        dropped = {**base, 'message_key': 'b:2', 'state': 'complete', 'job_ids': [],
+                   'error_type': 'duplicate:of:a:1'}
+        self.assertEqual(pipeline.find_duplicates([waiting], [dropped]), {})
+        repost = {**base, 'message_key': 'c:3', 'state': 'pending', 'job_ids': []}
+        self.assertEqual(pipeline.find_duplicates([repost], [waiting]), {'c:3': 'duplicate:of:a:1'})
+
+    def test_ai_failure_with_nothing_extracted_is_retried_not_dropped(self):
+        receipt = self.receipt([])
+        receipt['raw_text'] = 'مطلوب للعمل، للتقديم اتصل 07901234567'
+        with patch.object(scraper, 'raw_job_allowed', return_value=False), \
+             patch.object(pipeline, 'fallback_post', return_value=scraper.ParsedPost(jobs=[])):
+            result, commits = self.run_receipt(receipt)
+        self.assertEqual((commits[0]['records'], commits[0]['retry'], commits[0]['error']),
+                         ([], True, 'TimeoutError'))
 
 
 class BoundedExtractionTest(unittest.TestCase):

@@ -319,14 +319,14 @@ class GeminiFallbackTest(unittest.TestCase):
             return 'complete'
 
         # Simulate Gemini ClientError 404 / 504; Groq fallback must run cleanly
-        # with no TypeError and commit as complete (fallback publishes).
+        # with no TypeError and keep the receipt queued for AI.
         with patch.object(pipeline, 'commit_jobs', new=commit):
             result = asyncio.run(pipeline.process_receipt(
                 None, HealingDB([receipt]), receipt, 'native',
                 batch_failure='ClientError[404]', groq_api_key='k', groq_model='openai/gpt-oss-120b'))
         self.assertTrue(result['retry'])
         self.assertGreater(len(commits[0][0]), 0)
-        self.assertFalse(commits[0][1])  # not retried further
+        self.assertTrue(commits[0][1])  # retried by a later AI pass
 
 
 class NonJobFilteredTest(unittest.TestCase):
