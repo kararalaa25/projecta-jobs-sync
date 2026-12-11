@@ -26,8 +26,19 @@ def employment_type(text):
     if len(specific)==1:
         return next(iter(specific))
     return next(iter(shifts)) if len(shifts)==1 else None
+DISTRICTS=json.loads((Path(__file__).parent/'config/districts.json').read_text())
+def district_locations(value):
+    found=[]
+    for governorate,names in DISTRICTS.items():
+        for name in map(normalize,names):
+            # "للمنصور" drops the alef of "ال".
+            forms=re.escape(name)+('|لل'+re.escape(name[2:]) if name.startswith('ال') else '')
+            match=re.search(r'(?<!\w)(?:و?ب|و)?(?:'+forms+r')(?!\w)',value)
+            if match:found.append((match.start(),governorate));break
+    return [g for _,g in sorted(found)]
 def locations(text):
-    value=normalize(text);found=[]
+    # "جسر ديالى" is a Baghdad district, not Diyala governorate.
+    value=normalize(text).replace('جسر ديالي','بغداد');found=[]
     for governorate in GOVERNORATES:
         positions=[]
         for alias in governorate['aliases']:
@@ -37,7 +48,8 @@ def locations(text):
                 explicit=bool(re.search(r'(?:الموقع|العنوان|المحافظه|مكان العمل|العمل في)\s*[:/\-]?\s*$',prefix))
                 positions.append((not explicit,match.start()))
         if positions:found.append((min(positions),governorate['id']))
-    return [g for _,g in sorted(found)]
+    # A named governorate wins; a district only fills the gap.
+    return [g for _,g in sorted(found)] or district_locations(value)
 PATTERNS=json.loads((Path(__file__).parent/'config/job-role-rules.json').read_text())['patterns']
 def classify_roles(text):
     value=normalize(text)

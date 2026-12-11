@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import telegram_scraper as scraper
+from iraq_taxonomy import normalize
 
 LOG = logging.getLogger('telegram_pipeline')
 PARSER_VERSION = 4
@@ -223,6 +224,38 @@ def _fallback_item(text):
     return jobs, shared
 
 
+# Admin-saved "remember this rule" aliases (ingestion_alias_rules), loaded per drain.
+ALIAS_RULES: list[dict] = []
+EMAIL_RE = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}')
+APPLY_LINK_RE = re.compile(r'(?:https?://)?(?:forms\.gle|docs\.google\.com/forms|forms\.office\.com|tally\.so/r|forms\.app|form\.jotform\.com)/\S+', re.I)
+
+
+# Specialist doctors file under General Physicians. The title must BE a doctor:
+# a procedure ("ليزر") or "driver for a doctor" is not a physician role.
+DOCTOR_TITLE_RE = re.compile(
+    r'^\W*(?:مطلوب\s+)?(?:طبيب|دكتور)|\b(?:doctor|physician|surgeon|internist|ophthalmologist|dermatologist|'
+    r'gyna?ecologist|cardiologist|neurologist|urologist|radiologist|pa?ediatrician|orthopa?edic)\b', re.I)
+NOT_PHYSICIAN_RE = re.compile(r'بيطر|مساعد|معاون|سائق|سكرتير|veterin|assistant|driver|secretary', re.I)
+# A contact recovered from outside an offer must read as "apply here", not as a sale or course.
+APPLY_CUE_RE = re.compile(r'تواصل|تقديم|اتصال|مراسل|السير[ةه]|واتس|الرقم|apply|contact|\bcv\b|send|whats', re.I)
+UNRELATED_RE = re.compile(r'للبيع|للإيجار|للايجار|كورس|دورة تدريبية|إجازة|اجازة|أبحث عن|ابحث عن|for sale|for rent|course', re.I)
+
+
+def role_fallback(title):
+    """A role for a title the taxonomy missed: a saved admin rule, or a plain doctor title."""
+    doctor = bool(DOCTOR_TITLE_RE.search(title)) and not NOT_PHYSICIAN_RE.search(title)
+    alias = alias_value('role', title)
+    if alias == 'General Physicians' and not doctor:
+        alias = None
+    return alias or ('General Physicians' if doctor else None)
+
+
+def alias_value(kind, text):
+    value = normalize(text)
+    return next((rule['normalized_value'] for rule in ALIAS_RULES
+                 if rule['kind'] == kind and normalize(rule['alias_pattern']) in value), None)
+
+
 def job_records(parsed, message, chat_id, channel, storage, fallback=False):
     """Scope contacts, classification and locations to one offer + common context."""
     records, seen = [], set()
@@ -237,17 +270,50 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
     local_values = {key: {item[key] for item in local_contacts if item.get(key)} for key in common_contacts}
     shared_contacts = {key: (value if value and value not in local_values[key] else None)
                        for key, value in common_contacts.items()}
+    # The post's only phone/email/link is everyone's when one offer exists, or
+    # when it sits outside every offer (a shared header or footer).
+    def sole(pattern, text):
+        found = list(dict.fromkeys(m.group() for m in pattern.finditer(text)))
+        if len(found) != 1:
+            return None
+        value = found[0]
+        if any(value in job.source_text.translate(scraper.ARABIC_DIGITS) for job in ordered):
+            return value if len(ordered) == 1 else None
+        # Outside every offer: judge its own line plus the one above it.
+        lines = [line for line in text.splitlines() if line.strip()]
+        at = next((i for i, line in enumerate(lines) if value.strip() in line), None)
+        if at is None:
+            return None
+        around = '\n'.join(lines[max(0, at - 1):at + 1])
+        return value if APPLY_CUE_RE.search(around) and not UNRELATED_RE.search(around) else None
+    digits = message.raw_text.translate(scraper.ARABIC_DIGITS)
+    phone = sole(scraper.PHONE_PATTERN, digits)
+    # Only the number: other handles in the post may belong to someone else.
+    sole_phone = {**scraper.extract_contacts(phone), 'contact_telegram': None} if phone else None
+    sole_email, sole_link = sole(EMAIL_RE, message.raw_text), sole(APPLY_LINK_RE, message.raw_text)
     for job, local in zip(ordered, local_contacts):
         if not job.is_job_offer or job.disposition in ('marketplace_item', 'ignore'):
             continue
         section = job.source_text.strip()
         contacts = {key: local[key] or shared_contacts[key] for key in local}
+        single = len(ordered) == 1
+        if not any(contacts.values()) and sole_phone:
+            contacts = sole_phone
         roles = scraper.classify_roles(job.title or '') or scraper.classify_roles(section)
         role_categories = list(dict.fromkeys(r for r in [*roles, job.role_category] if r))
+        if not role_categories:
+            alias = role_fallback(job.title or '')
+            role_categories = [alias] if alias else []
         title = (job.title or next((line.strip() for line in section.splitlines() if line.strip()), 'فرصة عمل')).strip()[:200]
         if len(role_categories) != 1 or not job.title or not job.title.strip():
             scraper.add_review_reason(parsed, 'unknown_specialty')
         places = scraper.locations(section) or scraper.locations(common)
+        if not places:
+            alias = alias_value('city', section + '\n' + common)
+            places = [alias] if alias else []
+        post_places = scraper.locations(message.raw_text)
+        location_conflict = bool(post_places and job.city and job.city not in post_places
+                                 and job.city in [g['id'] for g in scraper.GOVERNORATES])
         default_city = places[0] if places else (job.city if job.city in [g['id'] for g in scraper.GOVERNORATES] else '')
         # One LLM job may bundle several roles/cities; publish each as its own offer.
         count = min(MAX_SPLIT_OFFERS, max(len(role_categories), len(places), 1))
@@ -263,6 +329,12 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
             part_places = scraper.locations(part) or ([city] if city else [])
             variant_title = part[:200] if count > 1 and lines else title
             description = part + ('\n\n' + common if common else '')
+            email, link = EMAIL_RE.search(description), APPLY_LINK_RE.search(description)
+            email = email.group() if email else sole_email
+            link = link.group() if link else sole_link
+            missing = [value for value in (email, link) if value and value not in description]
+            if missing:
+                description += '\n\nللتقديم: ' + ' '.join(missing)
             # Don't multiply identical extractions, but keep same-role distinct offers.
             fingerprint = (part,role,city,job.company_name,job.salary_text,job.employment_type)
             if fingerprint in seen:
@@ -287,6 +359,8 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
                     'employment_type':schedule,'parsing_status':'retry' if fallback else 'parsed','parser_version':PARSER_VERSION,'job_index':index+1,
                     'classification':getattr(parsed,'classification',None),'disposition':job.disposition,
                     'needs_review':bool(getattr(parsed,'needs_review',False) or fallback),
+                    'email':email,'apply_link':link,'location_conflict':location_conflict,
+                    'own_contact':any(local.values()),
                     'review_reasons':list(getattr(parsed,'review_reasons',[]) or [])}
             records.append({'id':identity,'title':variant_title,'description':description,'role_category':role,
                             'location_city':city or '', 'salary_range':salary,'employment_type':native_schedule,
@@ -618,32 +692,33 @@ HARD_REVIEW_REASONS = frozenset({
 
 
 def record_initial_status(record, review_reasons, classification, fallback):
-    """'active' or 'pending' for one extracted record.
+    """'active' or 'pending' (the admin Urgent queue) for one extracted record.
 
-    - Regex/raw fallback output is always pending (AI re-extraction promotes it).
-    - A clean post (no review reasons, not mixed) publishes exactly as before.
-    - Otherwise publish only when no HARD reason is present and the record is
-      self-sufficient: an AI job_offer with a title, a canonical role and a contact.
+    Publishes only an AI-read job offer with a title, a canonical role and a way
+    to apply, with no HARD review flag and no conflicting location. A post that
+    names no location at all still publishes. Regex/raw fallback output waits
+    for the AI retry.
     """
     if fallback:
-        return 'pending'
-    reasons = set(review_reasons or [])
-    if not reasons and classification != 'mixed':
-        return 'active'
-    if reasons & HARD_REVIEW_REASONS:
         return 'pending'
     try:
         meta = json.loads(record.get('contact_info') or '{}')
     except (TypeError, ValueError):
         return 'pending'
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or meta.get('parsing_status') != 'parsed' or meta.get('location_conflict'):
         return 'pending'
-    if meta.get('parsing_status') != 'parsed' or meta.get('disposition') != 'job_offer':
+    hard = set(review_reasons or []) & HARD_REVIEW_REASONS
+    if meta.get('own_contact'):
+        hard.discard('ambiguous_shared_contact')  # It does not rely on the shared one.
+    if hard:
+        return 'pending'
+    # A flagged or mixed post must also say outright that this entry is a vacancy.
+    if (review_reasons or classification == 'mixed') and meta.get('disposition') != 'job_offer':
         return 'pending'
     if not (record.get('title') or '').strip() or not (record.get('role_category') or '').strip():
         return 'pending'
     contact = any(record.get(k) for k in ('contact_phone', 'contact_whatsapp', 'contact_telegram')) \
-        or any(meta.get(k) for k in ('phone', 'whatsapp', 'telegram'))
+        or any(meta.get(k) for k in ('phone', 'whatsapp', 'telegram', 'email', 'apply_link'))
     return 'active' if contact else 'pending'
 
 
@@ -798,7 +873,14 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
             result = await retry_io(lambda:commit_jobs(db,receipt,[],False,'filtered:non_job',claim_token=claim_token))
             return {'outcome':result,'jobs':0,'retry':False,'filtered':True,
                     'needs_review':False,'review_reasons':[]}
-        if needs_review:
+        entries = parsed.jobs if parsed else []
+        if (needs_review and not prior_ids and not retry_ai
+                and 'ungrounded_excerpt' in review_reasons and classification != 'marketplace_item'
+                and (not entries or any(job.is_job_offer for job in entries))
+                and scraper.hiring_marker_present(text) and scraper.raw_job_allowed(text)):
+            # Looks like a real vacancy the AI could not ground: show it to a person.
+            records = [scraper.raw_record(message,receipt['chat_id'],receipt['channel'],storage)]
+        elif needs_review:
             # Genuine review-held items go to a dedicated non-retrying state.
             set_stage('commit')
             reason = ('review:' + ';'.join(review_reasons or ['review_required']))[:100]
@@ -928,6 +1010,14 @@ async def drain_inbox(gemini, db, storage, limit=BATCH_SIZE, budget_seconds=60,
         return {'status': 'below_threshold', 'queued': len(candidates), 'oldest_age_seconds': oldest_age,
                 'processed': 0, 'jobs': 0, 'retrying': 0, 'failed': 0, 'deferred': 0,
                 'review_held': held_count, 'filtered': 0, 'batched': 0, 'batch_error': None, 'duplicates': 0}
+
+    try:
+        rules = await retry_io(lambda: db.table('ingestion_alias_rules')
+            .select('kind,alias_pattern,normalized_value').execute())
+        ALIAS_RULES[:] = [rule for rule in rules.data or []
+                          if {'kind', 'alias_pattern', 'normalized_value'} <= rule.keys()]
+    except Exception as exc:
+        LOG.warning('Alias rules unavailable (%s)', type(exc).__name__)
 
     # Skip cross-channel reposts before any provider call; the oldest wins.
     prior = await retry_io(lambda: db.table('telegram_ingestion_messages')

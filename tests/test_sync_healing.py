@@ -364,14 +364,33 @@ class ReviewNonRetryingTest(unittest.TestCase):
             return 'complete'
 
         parsed = scraper.ParsedPost(jobs=[], needs_review=True,
-                                    review_reasons=['unknown_specialty'])
+                                    review_reasons=['ungrounded_excerpt'])
         with patch.object(scraper, 'parse_jobs', AsyncMock(return_value=parsed)), \
              patch.object(pipeline, 'commit_jobs', new=commit):
             result = asyncio.run(pipeline.process_receipt(
                 None, HealingDB([receipt]), receipt, 'native'))
-        self.assertTrue(result['needs_review'])
         self.assertFalse(result['retry'])
         self.assertFalse(result['filtered'])
+        # It reads as a vacancy, so a person gets a row to decide on.
+        [record] = commits[0][0]
+        self.assertEqual(record['initial_status'], 'pending')
+
+    def test_review_held_non_vacancy_stays_out_of_the_queue(self):
+        text = 'نصيحة طبيب: راجع الصيدلاني قبل تناول أي دواء جديد'
+        receipt = {'message_key': 'a:5', 'channel': 'chan', 'chat_id': -100, 'message_id': 5,
+                   'raw_text': text, 'posted_at': now_iso(), 'source_hash': scraper.text_hash(text),
+                   'attempts': 0, 'state': 'pending'}
+        commits = []
+
+        def commit(db, rec, records, retry=False, error=None, **kwargs):
+            commits.append((records, retry, error))
+            return 'complete'
+
+        parsed = scraper.ParsedPost(jobs=[], needs_review=True)
+        with patch.object(scraper, 'parse_jobs', AsyncMock(return_value=parsed)), \
+             patch.object(pipeline, 'commit_jobs', new=commit):
+            asyncio.run(pipeline.process_receipt(None, HealingDB([receipt]), receipt, 'native'))
+        self.assertEqual(commits[0][0], [])
         self.assertTrue(str(commits[0][2]).startswith('review:'))
 
 
