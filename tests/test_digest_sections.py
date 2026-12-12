@@ -62,6 +62,16 @@ class DigestSectionsTest(unittest.TestCase):
         parsed, _ = scraper.map_batch_items([item], [SECTIONS[0]], sections=True)
         self.assertEqual([j.source_text for j in parsed[0].jobs], [SECTIONS[0]])
 
+    def test_offers_quoted_from_one_section_keep_its_only_number(self):
+        ad = 'مندوب مبيعات\nالبصرة 5\nواسط 3\nإرسال واتساب 07748399058'
+        raw = SEP.join([ad, SECTIONS[2]])
+        jobs = [{'is_job_offer': True, 'title': 'مندوب', 'role_category': 'Medical Reps', 'source_text': line}
+                for line in ('البصرة 5', 'واسط 3')]
+        message = SimpleNamespace(raw_text=raw, id=1, date=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        records = pipeline.job_records(scraper.ParsedPost(jobs=jobs), message, -100, 'dnairaq', 'native')
+        self.assertEqual([r['contact_phone'] if 'contact_phone' in r else json.loads(r['contact_info'])['phone'] for r in records],
+                         ['07748399058', '07748399058'])
+
     def test_digest_never_goes_to_groq_as_one_post(self):
         with self.assertRaises(ValueError):
             asyncio.run(scraper.parse_jobs_with_groq(TEXT, 'key'))

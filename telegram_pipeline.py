@@ -291,6 +291,7 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
     # Only the number: other handles in the post may belong to someone else.
     sole_phone = {**scraper.extract_contacts(phone), 'contact_telegram': None} if phone else None
     sole_email, sole_link = sole(EMAIL_RE, message.raw_text), sole(APPLY_LINK_RE, message.raw_text)
+    digest = scraper.split_digest_items(message.raw_text)
     for job, local in zip(ordered, local_contacts):
         if not job.is_job_offer or job.disposition in ('marketplace_item', 'ignore'):
             continue
@@ -299,6 +300,12 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
         single = len(ordered) == 1
         if not any(contacts.values()) and sole_phone:
             contacts = sole_phone
+        # One digest section listing many places keeps its only number on all of them.
+        if not any(contacts.values()) and len(digest) > 1:
+            own = next((item for item in digest if section in item), '').translate(scraper.ARABIC_DIGITS)
+            numbers = list(dict.fromkeys(m.group() for m in scraper.PHONE_PATTERN.finditer(own)))
+            if len(numbers) == 1:
+                contacts = {**scraper.extract_contacts(numbers[0]), 'contact_telegram': None}
         roles = scraper.classify_roles(job.title or '') or scraper.classify_roles(section)
         role_categories = list(dict.fromkeys(r for r in [*roles, job.role_category] if r))
         if not role_categories:
