@@ -336,7 +336,7 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
             if missing:
                 description += '\n\nللتقديم: ' + ' '.join(missing)
             # Don't multiply identical extractions, but keep same-role distinct offers.
-            fingerprint = (part,role,city,job.company_name,job.salary_text,job.employment_type)
+            fingerprint = (part,role,city,job.company_name,job.salary_text,job.employment_type,part_contacts['contact_phone'],part_contacts['contact_telegram'])
             if fingerprint in seen:
                 continue
             seen.add(fingerprint)
@@ -348,9 +348,10 @@ def job_records(parsed, message, chat_id, channel, storage, fallback=False):
             salary = job.salary_text if job.salary_text and job.salary_text in scope else scraper.salary_text(part) or scraper.salary_text(common)
             # Skip near-duplicate offers: same role, city and salary within one
             # message so a single post does not emit identical offer cards.
-            if role and (role, city, salary) in offer_keys:
+            offer = (role, city, salary, part_contacts['contact_phone'], part_contacts['contact_telegram'])
+            if role and offer in offer_keys:
                 continue
-            offer_keys.add((role, city, salary))
+            offer_keys.add(offer)
             meta = {'phone':part_contacts['contact_phone'],'whatsapp':part_contacts['contact_whatsapp'],'telegram':part_contacts['contact_telegram'],
                     'company_name':job.company_name if job.company_name and job.company_name in scope else None,'source_url':scraper.telegram_source_url(chat_id,channel,message.id),
                     'telegram_message_id':scraper.message_key(chat_id,channel,message.id),'source_message_key':scraper.message_key(chat_id,channel,message.id),

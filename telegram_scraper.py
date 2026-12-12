@@ -773,6 +773,46 @@ def _validate_parsed_post(result: ParsedPost, text: str) -> ParsedPost:
     return result
 
 
+def merge_sections(text: str, parts: list[tuple[str, ParsedPost]]) -> ParsedPost:
+    """Join per-section results of a digest; each offer keeps its own city header and contact."""
+    first = next((line.strip() for line in text.splitlines() if line.strip()), '')
+    tag_roles = classify_roles(first.replace('_', ' ')) if first.startswith('#') else []
+    if not tag_roles and re.fullmatch(r'#\s*(?:ال)?صيدل[ةه]', first):
+        tag_roles = ['Pharmacists']
+    jobs, reasons = [], []
+    for section, parsed in parts:
+        offers = [job for job in parsed.jobs if job.is_job_offer]
+        for job in offers:
+            update = {'source_text': section} if len(offers) == 1 else {}
+            # "مطلوب تواجد" under #الصيدلة names no role of its own.
+            if len(tag_roles) == 1 and re.search(r'تواجد|صيدل', section) and not (job.role_category or classify_roles(job.title or '') or classify_roles(section)):
+                update['role_category'] = tag_roles[0]
+            jobs.append(job.model_copy(update=update))
+        reasons += [r for r in parsed.review_reasons if r not in ('mixed_content', 'unknown_specialty')]
+    if any(not (job.role_category and job.title) for job in jobs):
+        reasons.append('unknown_specialty')
+    result = ParsedPost(jobs=jobs[:100], shared_context=[])
+    result.classification = 'job_offer' if jobs else 'ignore'
+    for reason in dict.fromkeys(reasons):
+        add_review_reason(result, reason)
+    return result
+
+
+async def parse_digest(client, text: str, sections: list[str]) -> ParsedPost:
+    """One entry per section, so the model cannot merge or skip vacancies."""
+    parts = []
+    for start in range(0, len(sections), BATCH_MAX_POSTS):
+        chunk = sections[start:start + BATCH_MAX_POSTS]
+        parsed, errors = await _parse_batch_call(client, chunk, sections=True)
+        if any('ungrounded_excerpt' in p.review_reasons for p in parsed.values()):
+            raise ValueError('Digest section not extracted: ungrounded_excerpt')
+        if len(parsed) != len(chunk):
+            # A missing section would silently lose a vacancy.
+            raise ValueError(f'Digest section not extracted: {next(iter(errors.values()), "missing")}')
+        parts += [(section, parsed[i]) for i, section in enumerate(chunk)]
+    return merge_sections(text, parts)
+
+
 async def parse_jobs(client, text: str, groq_api_key: str | None = None, groq_model: str | None = None) -> ParsedPost:
     """Parse a Telegram post using Gemini, with Groq as automatic fallback.
 
@@ -783,6 +823,9 @@ async def parse_jobs(client, text: str, groq_api_key: str | None = None, groq_mo
     can decide whether to fall back to raw posting.
     """
     try:
+        sections = split_digest_items(text)
+        if len(sections) > 1:
+            return await parse_digest(client, text, sections)
         result = await _parse_schema(client, text, ParsedPost, MULTI_JOB_PROMPT)
         return _validate_parsed_post(result, text)
     except Exception as gemini_exc:
@@ -819,7 +862,7 @@ BATCH_MAX_CHARS = 60000
 TIMEOUT_CHUNK_SIZE = 5
 
 
-def map_batch_items(items, texts: list[str]) -> tuple[dict[int, ParsedPost], dict[int, str]]:
+def map_batch_items(items, texts: list[str], sections: bool = False) -> tuple[dict[int, ParsedPost], dict[int, str]]:
     """Validate each provider item alone so one bad result cannot drop its peers."""
     parsed, errors = {}, {}
     for item in items:
@@ -834,18 +877,21 @@ def map_batch_items(items, texts: list[str]) -> tuple[dict[int, ParsedPost], dic
         try:
             post = BatchPost.model_validate({**item, 'index': index})
             single = ParsedPost(**post.model_dump(exclude={'index'}))
+            # A digest section with one offer is that offer, however loosely the model quoted it.
+            if sections and len(single.jobs) == 1:
+                single.jobs[0].source_text = texts[index]
             parsed[index] = _validate_parsed_post(single, texts[index])
         except Exception as exc:
             errors[index] = validation_detail(exc)
     return parsed, errors
 
 
-async def _parse_batch_call(client, texts):
+async def _parse_batch_call(client, texts, sections=False):
     payload = json.dumps([{"index": index, "text": text}
                           for index, text in enumerate(texts)], ensure_ascii=False)
     result = await _parse_schema(client, payload, BatchEnvelope, BATCH_PROMPT,
                                  max_chars=BATCH_MAX_CHARS)
-    return map_batch_items(result.posts, texts)
+    return map_batch_items(result.posts, texts, sections)
 
 
 async def _parse_after_timeout(client, texts, chunk_size=TIMEOUT_CHUNK_SIZE):
@@ -873,10 +919,29 @@ async def parse_jobs_batch(client, texts: list[str]) -> tuple[dict[int, ParsedPo
         return {}, {}
     if len(texts) > BATCH_MAX_POSTS:
         raise ValueError("Batch exceeds the post limit")
-    try:
-        return await _parse_batch_call(client, texts)
-    except TimeoutError:
-        return await _parse_after_timeout(client, texts)
+    digests = {i: items for i, text in enumerate(texts) if len(items := split_digest_items(text)) > 1}
+    plain = [i for i in range(len(texts)) if i not in digests]
+    parsed, errors = {}, {}
+
+    async def read_plain():
+        if not plain:
+            return
+        chunk = [texts[i] for i in plain]
+        try:
+            chunk_parsed, chunk_errors = await _parse_batch_call(client, chunk)
+        except TimeoutError:
+            chunk_parsed, chunk_errors = await _parse_after_timeout(client, chunk)
+        parsed.update({plain[i]: value for i, value in chunk_parsed.items()})
+        errors.update({plain[i]: value for i, value in chunk_errors.items()})
+
+    async def read_digest(index, sections):
+        try:
+            parsed[index] = await parse_digest(client, texts[index], sections)
+        except Exception as exc:
+            errors[index] = validation_detail(exc)
+
+    await asyncio.gather(read_plain(), *(read_digest(i, items) for i, items in digests.items()))
+    return parsed, errors
 
 
 class GroqAPIError(ValueError):
@@ -921,6 +986,9 @@ async def parse_jobs_with_groq(text: str, api_key: str, model: str | None = None
     """
     if not api_key:
         raise ValueError("Groq API key not configured")
+    if len(split_digest_items(text)) > 1:
+        # One call over a whole digest merges and skips offers; wait for Gemini instead.
+        raise ValueError("Digest needs per-section extraction")
     model = model or GROQ_MODEL_DEFAULT
     instruction = MULTI_JOB_PROMPT + "\nReturn every field in this JSON schema, using null for unknowns:\n" + json.dumps(ParsedPost.model_json_schema(), ensure_ascii=False)
     headers = {

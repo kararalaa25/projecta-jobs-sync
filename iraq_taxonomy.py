@@ -42,11 +42,13 @@ def locations(text):
     for governorate in GOVERNORATES:
         positions=[]
         for alias in governorate['aliases']:
-            match=re.search(r'(?<!\w)(?:و?ب|و?في|و)?(?:ال)?'+re.escape(normalize(alias))+r'(?!\w)',value)
-            if match:
+            for match in re.finditer(r'(?<!\w)(?:و?ب|و?في|و)?(?:ال)?'+re.escape(normalize(alias))+r'(?!\w)',value):
                 prefix=value[max(0,match.start()-25):match.start()]
+                # "حي ميسان" or "شارع الكوفه" names a neighbourhood, not the governorate.
+                if re.search(r'(?<!\w)(?:حي|شارع)\s+$',prefix):continue
                 explicit=bool(re.search(r'(?:الموقع|العنوان|المحافظه|مكان العمل|العمل في)\s*[:/\-]?\s*$',prefix))
                 positions.append((not explicit,match.start()))
+                break
         if positions:found.append((min(positions),governorate['id']))
     # A named governorate wins; a district only fills the gap.
     return [g for _,g in sorted(found)] or district_locations(value)
