@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import telegram_pipeline as pipeline
 import telegram_scraper as scraper
@@ -393,6 +393,31 @@ class ReviewNonRetryingTest(unittest.TestCase):
         self.assertEqual(commits[0][0], [])
         self.assertTrue(str(commits[0][2]).startswith('review:'))
 
+
+class WaitingJobsSurviveRereadTest(unittest.TestCase):
+    def reread(self, jobs):
+        receipt = {'message_key': 'a:6', 'channel': 'chan', 'chat_id': -100, 'message_id': 6,
+                   'raw_text': TEXT, 'posted_at': now_iso(), 'source_hash': scraper.text_hash(TEXT),
+                   'attempts': 0, 'state': 'retry', 'job_ids': ['1', '2']}
+        commit, hold = MagicMock(return_value='complete'), MagicMock()
+        with patch.object(scraper, 'parse_jobs', AsyncMock(return_value=scraper.ParsedPost(jobs=jobs))), \
+             patch.object(pipeline, 'commit_jobs', new=commit), \
+             patch.object(pipeline, 'hold_receipt', new=hold), \
+             patch.object(pipeline, 'job_records', return_value=list(jobs)), \
+             patch.object(pipeline, 'prior_jobs_public', return_value=False):
+            result = asyncio.run(pipeline.process_receipt(
+                None, HealingDB([receipt]), receipt, 'native'))
+        return result, commit
+
+    def test_empty_reread_holds_instead_of_archiving(self):
+        result, commit = self.reread([])
+        self.assertTrue(result['held'])
+        commit.assert_not_called()
+
+    def test_shorter_reread_holds_instead_of_archiving(self):
+        result, commit = self.reread([SimpleNamespace(is_job_offer=True)])
+        self.assertEqual(result['reason'], 'partial_group_change')
+        commit.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()

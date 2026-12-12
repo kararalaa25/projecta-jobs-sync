@@ -725,8 +725,7 @@ def record_initial_status(record, review_reasons, classification, fallback):
 def prior_jobs_public(db, receipt):
     """True when any previously published job of this receipt is live (active).
 
-    Holds exist to protect what visitors already see. When every prior job is
-    still pending (never public), an AI re-extraction may replace or retire it.
+    Spam and non-job edits may retire never-public jobs, but not live ones.
     A failed read counts as public, so live jobs are never removed blind.
     """
     ids = receipt.get('job_ids') or []
@@ -853,12 +852,13 @@ async def process_receipt(gemini, db, receipt, storage, parser='hybrid', *,
         reason = ('deferred:ai_unavailable:' + str(error or 'fallback'))[:100]
         result = await retry_io(lambda:commit_jobs(db,receipt,[],True,reason,claim_token=claim_token))
         return {'outcome':result,'jobs':0,'retry':True,'deferred_published':True,'filtered':False}
-    if (prior_ids and records and len(records) < len(prior_ids)
-            and await asyncio.to_thread(prior_jobs_public, db, receipt)):
+    # Jobs waiting for review count like live ones: a re-read never retires them.
+    if prior_ids and records and len(records) < len(prior_ids):
         return held('partial_group_change')
     set_stage('deletion')
     if (prior_ids and not records and deletion_decision(db, receipt, text, records) == 'hold'
-            and await asyncio.to_thread(prior_jobs_public, db, receipt)):
+            and (scraper.ingestion_allowed(text)
+                 or await asyncio.to_thread(prior_jobs_public, db, receipt))):
         return held('nonoffer_reclassification')
     # AI failed: keep the receipt in the retry queue so a later AI pass can
     # publish it. A retry commit does not rewrite existing rows, so a post with
