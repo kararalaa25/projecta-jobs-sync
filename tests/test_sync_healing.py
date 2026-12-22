@@ -205,14 +205,18 @@ class ReconciliationTest(unittest.TestCase):
                 q.rows = [{'id': 'job-present'}]
             return q
 
+        job_offer_queries = 0
         original_table = db.table
         def table_stub(name):
+            nonlocal job_offer_queries
             if name == 'job_offers':
+                job_offer_queries += 1
                 return HealingQuery([{'id': 'job-present'}])
             return original_table(name)
         db.table = table_stub
 
         requeued = asyncio.run(pipeline.reconcile_missing_jobs(db))
+        self.assertEqual(job_offer_queries, 1)
         self.assertIn('a:1', requeued)
         self.assertNotIn('a:2', requeued)
         self.assertNotIn('a:3', requeued)  # not complete, not reconciled

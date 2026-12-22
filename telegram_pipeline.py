@@ -440,16 +440,21 @@ async def reconcile_missing_jobs(db):
     now_dt = datetime.now(timezone.utc)
     rows = await retry_io(lambda: db.table('telegram_ingestion_messages')
         .select('message_key,job_ids,lease_until').eq('state', 'complete').execute())
-    candidates = []
-    for row in rows.data or []:
-        ids = row.get('job_ids') or []
-        if not ids or not lease_expired(row, now_dt):
-            continue
-        present = await retry_io(lambda: db.table('job_offers').select('id')
-            .in_('id', ids).execute())
-        present_ids = {r['id'] for r in (present.data or [])}
-        if any(job_id not in present_ids for job_id in ids):
-            candidates.append(row)
+    eligible = [
+        row for row in (rows.data or [])
+        if (row.get('job_ids') or []) and lease_expired(row, now_dt)
+    ]
+    all_ids = list(dict.fromkeys(job_id for row in eligible for job_id in row['job_ids']))
+    present_ids = set()
+    for start in range(0, len(all_ids), 100):
+        chunk = all_ids[start:start + 100]
+        present = await retry_io(lambda chunk=chunk: db.table('job_offers').select('id')
+            .in_('id', chunk).execute())
+        present_ids.update(r['id'] for r in (present.data or []))
+    candidates = [
+        row for row in eligible
+        if any(job_id not in present_ids for job_id in row['job_ids'])
+    ]
     requeued = []
     for row in candidates:
         def write(row=row):
